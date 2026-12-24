@@ -1,0 +1,16 @@
+{
+  "mo2_dir": "D:\\SkyrimSE\\iniRePather-Skyrim",
+  "profile": "JueLunV6.1 -VC",
+  "mods_dir": "D:\\SkyrimSE\\iniRePather-Skyrim\\mods",
+  "output_mod": "Necoco Tailor Full Output",
+  "group": "Necoco Full Conversions",
+  "extra_groups": ["UBE", "UBE Female"],
+  "body_mod": "Necoco Body for UBE 2.0 - Standalone Repack - Regular UBE Outfits, Gloves and Shoes Fit",
+  "body_osp": "UBE SE 2.0 - Necoco Body.osp",
+  "body_set": "UBE SE 2.0 - Necoco Body",
+  "match_cutoff": 6.0,
+  "knn_k": 8,
+  "include_partial": true,
+  "skip_hair": true,
+  "enabled": true
+}
