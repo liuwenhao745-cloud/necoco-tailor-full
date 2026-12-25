@@ -32,36 +32,176 @@ ube_field = None
 _target_osp = None
 
 
-def find_mo2_ini(mo2_dir: str, profile: str) -> str:
-    """Find the ModOrganizer.ini for the given MO2 instance/profile."""
-    mo2 = Path(mo2_dir)
-    cands = []
+def _ini_unwrap(v: str) -> str:
+    """Decode a ModOrganizer.ini value (Qt @ByteArray, quotes, doubled slashes)."""
+    v = (v or "").strip()
+    m = re.match(r"@ByteArray\((.*)\)$", v)
+    if m:
+        v = m.group(1)
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v.replace("\\\\", "\\")
+
+
+def _read_mo2_ini_values(text: str) -> dict:
+    keys = ("gamePath", "selected_profile", "base_directory", "mod_directory",
+            "profiles_directory", "overwrite_directory")
+    out = {}
+    for key in keys:
+        m = re.search(r"(?im)^\s*" + re.escape(key) + r"\s*=\s*(.*?)\s*$", text)
+        out[key] = _ini_unwrap(m.group(1)) if m else ""
+    return out
+
+
+def _mo2_candidate_paths(mo2: Path, explicit: str = "") -> list[Path]:
+    cands: list[Path] = []
+    if explicit:
+        cands.append(Path(explicit))
+    # portable instances: ini next to ModOrganizer.exe (or in the picked folder)
+    cands += [mo2 / "ModOrganizer.ini", mo2.parent / "ModOrganizer.ini"]
+    # global instances: %LOCALAPPDATA%\ModOrganizer\<instance>\ModOrganizer.ini
     local = Path(os.environ.get("LOCALAPPDATA", "")) / "ModOrganizer"
     if local.is_dir():
-        cands += list(local.glob("*/ModOrganizer.ini"))
-    cands += [mo2 / "ModOrganizer.ini"]
+        cands += sorted(local.glob("*/ModOrganizer.ini"))
+    out: list[Path] = []
+    seen = set()
     for p in cands:
         try:
-            s = p.read_text(encoding="utf-8-sig", errors="replace")
-            g = re.search(r"(?im)^\s*gamePath\s*=\s*(.*?)\s*$", s)
-            prof = re.search(r"(?im)^\s*selected_profile\s*=\s*(.*?)\s*$", s)
-            if not g:
+            key = os.path.normcase(os.path.abspath(str(p)))
+            if key in seen or not p.is_file():
                 continue
-            gp = g.group(1).strip()
-            m = re.match(r"@ByteArray\((.*)\)$", gp)
-            if m:
-                gp = m.group(1)
-            gp = gp.replace("\\\\", "\\")
-            if not gp:
-                continue
-            root = Path(gp)
-            if root.name.lower() == "stockgame":
-                root = root.parent
-            if root.resolve() == mo2.resolve():
-                return str(p)
+            seen.add(key)
+            out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def _candidate_layout_from_ini(p: Path, text: str) -> dict:
+    """Resolve a ModOrganizer.ini with the same semantics as env.layout().
+
+    Crucially this uses base_directory / mod_directory / profiles_directory,
+    not only the gamePath's parent, because gamePath may point to a completely
+    separate game installation (including one not named "StockGame").
+    """
+    d = _read_mo2_ini_values(text)
+    ini_dir = p.resolve().parent
+
+    def pth(value: str, base: Path) -> Path:
+        value = (value or "").strip().replace("%BASE_DIR%", str(base))
+        if not value:
+            return Path()
+        q = Path(value)
+        if not q.is_absolute():
+            q = base / q
+        return Path(os.path.normpath(str(q)))
+
+    base = pth(d.get("base_directory", ""), ini_dir) if d.get("base_directory") else ini_dir
+    mods = pth(d.get("mod_directory", ""), base) if d.get("mod_directory") else base / "mods"
+    profiles = pth(d.get("profiles_directory", ""), base) if d.get("profiles_directory") else base / "profiles"
+    game_raw = (d.get("gamePath", "") or "").replace("%BASE_DIR%", str(base))
+    game = pth(game_raw, base) if game_raw else Path()
+    return {
+        "ini": p,
+        "ini_dir": ini_dir,
+        "base": base,
+        "mods": mods,
+        "profiles": profiles,
+        "game": game,
+        "selected_profile": d.get("selected_profile", ""),
+    }
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def find_mo2_ini(mo2_dir: str, profile: str, mods_dir: str = "",
+                 explicit: str = "") -> str:
+    """Find the ModOrganizer.ini for the given MO2 instance/profile.
+
+    Identification no longer depends on gamePath being inside the MO2 folder.
+    It matches by (in order of preference):
+      * explicit mods_dir / mo2_dir against base_directory, mod_directory or
+        profiles_directory in the candidate ini;
+      * portable ini location (next to the picked MO2 folder);
+      * StockGame/game-folder layout as a last path-based fallback;
+      * a unique candidate whose selected_profile matches (and exists).
+    """
+    mo2 = Path(mo2_dir)
+    target_mods = Path(mods_dir) if mods_dir else mo2 / "mods"
+    target_profiles = mo2 / "profiles"
+    target_profile = profile or ""
+    scored: list[tuple[int, str, Path]] = []
+    fallbacks: list[Path] = []
+
+    if explicit:
+        ep = Path(explicit)
+        if ep.is_file():
+            return str(ep)
+
+    for p in _mo2_candidate_paths(mo2, explicit):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+            layout = _candidate_layout_from_ini(p, text)
         except Exception:
             continue
-    raise FileNotFoundError(f"无法定位 {mo2_dir} 的 ModOrganizer.ini（用于 UBE Tailor 转换引擎）。")
+        base, mods, profiles, game = layout["base"], layout["mods"], layout["profiles"], layout["game"]
+        want_profile = target_profile or layout["selected_profile"]
+        # The conversion engine (env.layout) needs this profile's files too;
+        # do not select an ini whose directory fields point somewhere unusable.
+        if not want_profile or not (profiles / want_profile / "modlist.txt").is_file():
+            continue
+        score = 0
+        # base_directory / mod_directory are the authoritative MO2 paths,
+        # regardless of where gamePath points.
+        if _same_path(mo2, base):
+            score = max(score, 100)
+        if _same_path(mo2, layout["ini_dir"]):
+            score = max(score, 95)
+        if _same_path(target_mods, mods):
+            score = max(score, 90)
+        if _same_path(profiles.parent, mo2) or _same_path(profiles, target_profiles):
+            score = max(score, 85)
+        # Backwards-compatible game folder fallback (StockGame parent / game dir).
+        if game:
+            if game.name.lower() == "stockgame":
+                if _same_path(game.parent, mo2):
+                    score = max(score, 80)
+            elif _same_path(game, mo2) or _same_path(game.parent, mo2):
+                score = max(score, 80)
+        if score == 0:
+            # Last resort for global instances that have no usable path fields:
+            # remember a matching profile, but only use it if it is the unique
+            # candidate after all path-based matching fails.
+            if target_profile and layout["selected_profile"] == target_profile:
+                fallbacks.append(layout["ini"])
+            continue
+        # Prefer the candidate whose selected profile is the one we're using.
+        if target_profile and layout["selected_profile"] == target_profile:
+            score += 20
+        scored.append((score, str(p), layout["ini"]))
+
+    if not scored and len(fallbacks) == 1:
+        return str(fallbacks[0])
+    if not scored and len(fallbacks) > 1:
+        raise FileNotFoundError(
+            f"无法唯一定位 {mo2_dir} 的 ModOrganizer.ini：有 {len(fallbacks)} 个候选的 selected_profile 都是 "
+            f"{target_profile!r}，且没有 base_directory/mod_directory 可用于区分。"
+            f"请为工具配置 mo2_ini 路径。"
+        )
+    if not scored:
+        raise FileNotFoundError(
+            f"无法定位 {mo2_dir} 的 ModOrganizer.ini（用于转换引擎）。"
+            f"已检查：便携目录和 %LOCALAPPDATA%\\ModOrganizer\\*\\ModOrganizer.ini；"
+            f"请确认 MO2 目录或 profile 是否正确，或为工具配置 mo2_ini 路径。"
+        )
+    scored.sort(key=lambda t: (-t[0], t[1].lower()))
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        nt.log(f"[warn] 多个 ModOrganizer.ini 匹配度相同，使用 {scored[0][1]}")
+    return scored[0][1]
 
 
 def configure(cfg: dict):
@@ -69,7 +209,9 @@ def configure(cfg: dict):
     global _IMPORTED, env, tc, mp, ube_field, _target_osp
     if _IMPORTED:
         return
-    ini = find_mo2_ini(cfg["mo2_dir"], cfg.get("profile", ""))
+    ini = find_mo2_ini(cfg["mo2_dir"], cfg.get("profile", ""),
+                       mods_dir=cfg.get("mods_dir", ""),
+                       explicit=cfg.get("mo2_ini", ""))
     HOME.mkdir(parents=True, exist_ok=True)
     out_dir = str(nt.output_mod_dir(cfg))
     (HOME / "settings.json").write_text(json.dumps({
