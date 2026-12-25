@@ -49,6 +49,7 @@ DEFAULT_CONFIG = {
     "mo2_dir": r"D:\SkyrimSE\iniRePather-Skyrim",
     "profile": "JueLunV6.1 -VC",
     "mods_dir": "",
+    "mo2_ini": "",
     "output_mod": "Necoco Tailor Output",
     "group": GROUP_MAIN,
     "extra_groups": EXTRA_GROUPS,
