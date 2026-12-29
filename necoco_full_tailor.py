@@ -4,6 +4,8 @@
 
 This wraps an adapted copy of Desertravel's UBE Tailor conversion engine (GPLv3)
 so the user does not have to run UBE Tailor, create a plugin or repoint ESPs.
+Use `--lang en` anywhere on the command line (or set "language": "en" in
+settings.json) for English output.
 """
 from __future__ import annotations
 
@@ -13,8 +15,47 @@ import time
 import traceback
 from pathlib import Path
 
+import i18n
 import nt_core as nt
 import full_bridge as fb
+
+_CLI_LANG_OVERRIDE = None
+
+
+def T(zh: str, en: str) -> str:
+    return i18n.choose(nt.get_language(), zh, en)
+
+
+def _extract_lang(argv):
+    """Pull --lang / --lang=... from anywhere in argv; return (clean_argv, lang)."""
+    clean = []
+    lang = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--lang":
+            if i + 1 < len(argv):
+                lang = argv[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if a.startswith("--lang="):
+            lang = a.split("=", 1)[1]
+            i += 1
+            continue
+        clean.append(a)
+        i += 1
+    return clean, i18n.normalize_lang(lang) if lang is not None else None
+
+
+def _arg_value(argv, name, default=""):
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
 
 
 def setup_log(name):
@@ -43,6 +84,12 @@ def cfg_from_args(args):
         cfg["profile"] = args.profile
     if getattr(args, "out_dir", None):
         cfg["output_mod"] = str(Path(args.out_dir).resolve())
+    if getattr(args, "no_unify_body", False):
+        cfg["unify_body"] = False
+    if _CLI_LANG_OVERRIDE:
+        cfg["language"] = _CLI_LANG_OVERRIDE
+    cfg["language"] = i18n.normalize_lang(cfg.get("language", "zh"))
+    nt.set_language(cfg["language"])
     cfg = nt.ensure_config(cfg)
     return cfg
 
@@ -62,55 +109,96 @@ def scan_items(cfg):
 
 
 def show_items(items, manifest, limit=80):
-    print(f"{'状态':<10} {'CBBE项目':<9} {'类型':<8} {'Base（服装/部件）':<52} {'槽位'}")
+    if T("zh", "en") == "zh":
+        print(f"{'状态':<10} {'CBBE项目':<9} {'类型':<8} {'Base（服装/部件）':<52} {'槽位'}")
+    else:
+        print(f"{'State':<10} {'CBBE':<9} {'Kind':<8} {'Base (outfit/part)':<52} {'Slots'}")
     print("-" * 120)
     for it in items[:limit]:
         print(f"{state_label(it, manifest):<10} {it.get('cbbe') or '-':<9} {it.get('kind',''):<8} "
               f"{it['base'][:52]:<52} {it.get('slots')}")
     if len(items) > limit:
-        print(f"... 还有 {len(items) - limit} 项；用 --filter 缩小范围")
+        print(T(f"... 还有 {len(items) - limit} 项；用 --filter 缩小范围",
+                f"... {len(items) - limit} more item(s); use --filter to narrow the list"))
+
+
+def collect_exit_code(cfg, msgs):
+    if any("[error]" in (m or "") for m in msgs):
+        return 1
+    if cfg.get("unify_body", True):
+        try:
+            st = (nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}).get("status")
+        except Exception:
+            st = None
+        if st not in ("built", "fallback_native"):
+            return 1
+    return 0
 
 
 def main(argv=None):
+    global _CLI_LANG_OVERRIDE
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    ap = argparse.ArgumentParser(prog="necoco_full_tailor", description="Necoco Tailor Full - CBBE/3BA → Necoco 一步转换")
-    ap.add_argument("--settings")
-    ap.add_argument("--mo2")
-    ap.add_argument("--profile")
-    ap.add_argument("--out-dir", help="测试用：绝对输出目录，不修改 modlist")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    clean_argv, lang_override = _extract_lang(raw_argv)
+    _CLI_LANG_OVERRIDE = lang_override
+    settings_arg = _arg_value(clean_argv, "--settings")
+    cfg_for_help = nt.load_config(settings_arg or None)
+    help_lang = lang_override or i18n.normalize_lang(cfg_for_help.get("language", "zh"))
+    nt.set_language(help_lang)
+
+    ap = argparse.ArgumentParser(
+        prog="necoco_full_tailor",
+        description=T("Necoco Tailor Full - CBBE/3BA → Necoco 一步转换（支持 --lang zh|en）",
+                      "Necoco Tailor Full - CBBE/3BA → Necoco one-step converter (supports --lang zh|en)"),
+    )
+    ap.add_argument("--settings", help=T("自定义 settings.json 路径", "custom settings.json path"))
+    ap.add_argument("--mo2", help=T("MO2 根目录", "MO2 root folder"))
+    ap.add_argument("--profile", help=T("MO2 profile", "MO2 profile"))
+    ap.add_argument("--out-dir", help=T("测试用：绝对输出目录，不修改 modlist", "test only: absolute output folder; does not edit modlist"))
+    ap.add_argument("--no-unify-body", action="store_true", help=T("关闭自动统一裸体到 UBE Necoco", "disable automatic UBE Necoco body unification"))
+    ap.add_argument("--lang", metavar="zh|en", help=T("界面/输出语言（可在命令任意位置指定）", "interface/output language (may be placed anywhere on the command line)"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    ps = sub.add_parser("scan")
-    ps.add_argument("--filter")
-    ps.add_argument("--all-cbbe", action="store_true", help="也包括没有 CBBE/3BA BodySlide 项目、需先生成 CBBE 项目的服装")
+    ps = sub.add_parser("scan", help=T("扫描可转换服装", "scan convertible outfits"))
+    ps.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
+    ps.add_argument("--all-cbbe", action="store_true", help=T("也包括没有 CBBE/3BA BodySlide 项目、需先生成 CBBE 项目的服装",
+                                                               "also include outfits without a CBBE/3BA BodySlide project (needs CBBE project generation)"))
     ps.add_argument("--kind", help="clothing / jewelry / device / body")
-    ps.add_argument("--show", type=int, default=80)
+    ps.add_argument("--show", type=int, default=80, help=T("最多显示条数", "maximum rows to show"))
 
-    pc = sub.add_parser("convert")
-    pc.add_argument("--filter")
-    pc.add_argument("--all", action="store_true")
-    pc.add_argument("--limit", type=int)
-    pc.add_argument("--all-cbbe", action="store_true", help="也转换需要 stage1（先生成 CBBE 项目）的服装")
-    pc.add_argument("--kind")
-    pc.add_argument("--no-enable", action="store_true")
-    pc.add_argument("--build", action="store_true")
+    pc = sub.add_parser("convert", help=T("转换选中/筛选服装", "convert selected/filtered outfits"))
+    pc.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
+    pc.add_argument("--all", action="store_true", help=T("转换全部", "convert all"))
+    pc.add_argument("--limit", type=int, help=T("最多转换数量", "maximum number of items"))
+    pc.add_argument("--all-cbbe", action="store_true", help=T("也转换需要 stage1（先生成 CBBE 项目）的服装",
+                                                               "also convert outfits requiring stage1 (CBBE project generation)"))
+    pc.add_argument("--kind", help="clothing / jewelry / device / body")
+    pc.add_argument("--no-enable", action="store_true", help=T("不自动启用输出模组", "do not auto-enable the output mod"))
+    pc.add_argument("--build", action="store_true", help=T("转换后自动构建（需已就绪的 MO2 VFS）", "build after conversion (requires ready MO2 VFS)"))
 
-    pb = sub.add_parser("build")
-    pb.add_argument("--timeout", type=int, default=3600)
-    sub.add_parser("collect")
-    sub.add_parser("enable")
-    sub.add_parser("restore")
-    sub.add_parser("doctor")
-    args = ap.parse_args(argv)
+    pb = sub.add_parser("build", help=T("BodySlide 自动构建", "BodySlide auto build"))
+    pb.add_argument("--timeout", type=int, default=3600, help=T("BodySlide 超时秒数", "BodySlide timeout in seconds"))
+    pb.add_argument("--body-only", action="store_true", help=T("只构建统一裸体项目（快速，不重建全部服装）",
+                                                               "build only the unified body projects (fast; does not rebuild all outfits)"))
+    sub.add_parser("collect", help=T("收集 BodySlide 构建结果", "collect BodySlide build results"))
+    sub.add_parser("enable", help=T("置顶输出并禁用冲突身体包", "move output to top and disable conflicting body mods"))
+    sub.add_parser("restore", help=T("移除输出模组并备份", "remove and back up the output mod"))
+    sub.add_parser("doctor", help=T("环境与状态检查", "environment/status check"))
+    args = ap.parse_args(clean_argv)
+
     if args.cmd == "doctor":
         setup_log("doctor")
         cfg = cfg_from_args(args)
-        print("Necoco Tailor Full 0.1.0")
+        print(f"Necoco Tailor Full {nt.VERSION}")
         print("MO2:", cfg["mo2_dir"], "| profile:", cfg["profile"])
+        print(T("语言:", "Language:"), cfg.get("language"),
+              "| " + T("统一裸体:", "unify body:"), cfg.get("unify_body"),
+              "| " + T("回退模组:", "fallback mod:"), cfg.get("body_fallback_mod"),
+              "| " + T("冲突模组:", "conflict mods:"), cfg.get("body_conflict_mods") or [])
         fb.configure(cfg)
         print("UBE Tailor core:", getattr(fb.env, "VERSION", "?"), "| READY:", fb.env.READY)
         print("output:", fb.env.OUT_MOD, "| group:", fb.mp.GROUP)
@@ -126,6 +214,17 @@ def main(argv=None):
         print("BodySlide:", nt.find_bodyslide(cfg, nt.active_mods(cfg)))
         print("VFS active:", nt.vfs_ready(cfg))
         print("manifest items:", len(fb.manifest_items(cfg)))
+        try:
+            bu = nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}
+            if bu:
+                print("unified body:", bu.get("status"), "| prepared:", bu.get("prepared_at"),
+                      "| fallback used:", bool(bu.get("fallback_used")),
+                      "| projects:", [p.get("set_name") for p in bu.get("projects") or []])
+                print("unified targets:", bu.get("target_files") or [])
+            else:
+                print(T("统一裸体: 尚未准备", "unified body: not prepared yet"))
+        except Exception as e:
+            print("unified body state ERROR:", e)
         return 0
 
     if args.cmd == "restore":
@@ -136,26 +235,36 @@ def main(argv=None):
         return 0 if ok else 1
 
     lp = setup_log(args.cmd)
-    print("Necoco Tailor Full 0.1.0 | log:", lp)
+    print(f"Necoco Tailor Full {nt.VERSION} | " + T("日志:", "log:") + f" {lp}")
     try:
         cfg = cfg_from_args(args)
         if args.cmd == "enable":
+            if cfg.get("unify_body", True):
+                res = nt.ensure_unified_body_project(cfg, nt.active_mods(cfg))
+                print(res.get("message") or "")
             ok, msg = nt.try_enable_output_mod(cfg)
             print(msg)
-            return 0
+            return 0 if ok else 1
         if args.cmd == "collect":
             n, msgs = nt.collect_built_outputs(cfg, nt.active_mods(cfg))
             for m in msgs:
-                print(m)
-            return 0
+                if m:
+                    print(m)
+            return collect_exit_code(cfg, msgs)
         if args.cmd == "build":
-            ok, msg = nt.run_bodyslide_build(cfg, nt.active_mods(cfg), timeout=args.timeout)
+            if not args.body_only:
+                print(T(f"提示：完整组 '{cfg.get('group')}' 含全部已转换服装；如果服装已构建过、只需统一裸体，请改用 build --body-only。",
+                        f"Note: the full group '{cfg.get('group')}' contains all converted outfits; if outfits were already built and you only need to unify the body, use 'build --body-only'."))
+            ok, msg = nt.run_bodyslide_build(cfg, nt.active_mods(cfg), timeout=args.timeout,
+                                              body_only=args.body_only)
             print(msg)
             if ok:
                 n, msgs = nt.collect_built_outputs(cfg, nt.active_mods(cfg))
                 for m in msgs:
-                    print(m)
-            return 0 if ok else 1
+                    if m:
+                        print(m)
+                return collect_exit_code(cfg, msgs)
+            return 1
         fb.configure(cfg)
         mods = nt.active_mods(cfg)
         if args.cmd == "scan":
@@ -186,9 +295,10 @@ def main(argv=None):
             if args.limit:
                 items = items[:args.limit]
             if not items:
-                print("没有待转换项。")
+                print(T("没有待转换项。", "No pending items to convert."))
                 return 0
-            print(f"待转换: {len(items)} 项（顺序单线程；每套约 5–15 秒，含 stage1 的或无 CBBE 项目的可能更久）")
+            print(T(f"待转换: {len(items)} 项（顺序单线程；每套约 5–15 秒，含 stage1 的或无 CBBE 项目的可能更久）",
+                    f"To convert: {len(items)} item(s) (single-threaded; about 5–15 seconds each; stage1 or missing CBBE projects may take longer)"))
             by_base = {i["base"].lower(): i for i in items}
             bases = [i["base"] for i in items]
             t0 = time.time()
@@ -202,27 +312,44 @@ def main(argv=None):
                     print("   !! " + err)
 
             made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress)
-            print(f"完成: {len(made)} 成功, {len(failed)} 失败, 用时 {round(time.time()-t0,1)}s")
+            print(T(f"完成: {len(made)} 成功, {len(failed)} 失败, 用时 {round(time.time()-t0,1)}s",
+                    f"Done: {len(made)} succeeded, {len(failed)} failed, {round(time.time()-t0,1)}s"))
             for x in failed[:20]:
                 print("  FAILED:", x)
+            if cfg.get("unify_body", True):
+                res = nt.ensure_unified_body_project(cfg, mods)
+                print(res.get("message") or "")
             if args.out_dir:
-                print("测试输出目录:", nt.output_mod_dir(cfg))
+                print(T("测试输出目录: ", "Test output folder: ") + str(nt.output_mod_dir(cfg)))
             elif not args.no_enable:
                 ok, msg = nt.try_enable_output_mod(cfg)
                 print(msg)
-            print("\n下一步：")
-            print("  1) 重启 MO2，让输出模组出现在虚拟文件系统里")
-            print(f"  2) BodySlide 选组 '{cfg.get('group')}' -> 勾 Build Morphs -> Batch Build")
-            print("  3) 回工具运行 collect（或 GUI 收集构建结果）")
+            try:
+                mods = nt.active_mods(cfg)
+            except Exception:
+                pass
+            print(T("\n下一步：", "\nNext steps:"))
+            print(T("  1) 重启 MO2，让输出模组出现在虚拟文件系统里",
+                    "  1) Restart MO2 so the output mod appears in the virtual file system"))
+            print(T(f"  2) BodySlide 选组 '{cfg.get('group')}' -> 勾 Build Morphs -> Batch Build（组内已含统一裸体项目）",
+                    f"  2) In BodySlide select group '{cfg.get('group')}' -> tick Build Morphs -> Batch Build (the unified body projects are already in the group)"))
+            print(T("  3) 回工具运行 collect（或 GUI 收集构建结果）；会自动写入标准路径 + !UBE 路径",
+                    "  3) Run collect here (or click Collect in the GUI); it writes the standard path + !UBE path automatically"))
+            build_ok = True
             if args.build:
                 ok, msg = nt.run_bodyslide_build(cfg, mods)
                 print(msg)
+                build_ok = ok
                 if ok:
-                    nt.collect_built_outputs(cfg, mods)
-            return 0 if not failed else 1
+                    n, msgs = nt.collect_built_outputs(cfg, mods)
+                    for m in msgs:
+                        if m:
+                            print(m)
+                    build_ok = collect_exit_code(cfg, msgs) == 0
+            return 0 if not failed and build_ok else 1
         return 1
     except Exception as e:
-        print("ERROR:", e)
+        print(T("错误: ", "ERROR: ") + str(e))
         traceback.print_exc()
         return 1
 

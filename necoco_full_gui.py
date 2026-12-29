@@ -1,29 +1,110 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Necoco Tailor Full GUI - CBBE/3BA -> complete Necoco, one click."""
+"""Necoco Tailor Full GUI - CBBE/3BA -> complete Necoco, one click (zh / en)."""
 from __future__ import annotations
 
 import os
-import queue
-import threading
+import sys
 import time
 import traceback
-import tkinter as tk
+import faulthandler
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-import nt_core as nt
-import full_bridge as fb
+# MO2 starts the GUI with pythonw.exe (no console).  Without a startup log an
+# exception while the window is being built makes it flash and disappear with
+# no trace at all.  Set this up BEFORE importing tkinter / numpy: a failure in
+# those imports is one of the things that used to make the window vanish.
+_STARTUP_LOG = None
+_BOOT_FH = None
+try:
+    _stamp = time.strftime("%Y%m%d_%H%M%S")
+    _log_candidates = [Path(__file__).resolve().parent / "logs"]
+    if os.environ.get("LOCALAPPDATA"):
+        _log_candidates.append(Path(os.environ["LOCALAPPDATA"]) / "Necoco Tailor Full" / "logs")
+    if os.environ.get("TEMP"):
+        _log_candidates.append(Path(os.environ["TEMP"]) / "Necoco Tailor Full logs")
+    for _log_dir in _log_candidates:
+        try:
+            _log_dir.mkdir(parents=True, exist_ok=True)
+            _test_log = _log_dir / ("gui_startup_" + _stamp + ".log")
+            _BOOT_FH = open(_test_log, "a", encoding="utf-8", buffering=1)
+            _STARTUP_LOG = _test_log
+            _BOOT_FH.write("=== Necoco Tailor Full GUI startup ===\n")
+            faulthandler.enable(_BOOT_FH)
+            break
+        except Exception:
+            _BOOT_FH = None
+            _STARTUP_LOG = None
+except Exception:
+    _BOOT_FH = None
 
-STATUS_CN = {"pending": "待转换", "built": "已转换(UBE Tailor)", "done": "已转换", "converted": "已转换",
-             "oldrim": "旧版LE网格", "missing": "缺少网格", "head": "头部件"}
-CBBE_CN = {"mod": "已有CBBE/3BA项目", "made": "已生成CBBE项目", "": "需先生成CBBE项目"}
+
+def _boot_log(msg=""):
+    if _BOOT_FH is not None:
+        try:
+            _BOOT_FH.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+            _BOOT_FH.flush()
+        except Exception:
+            pass
+
+
+def _boot_error(where="startup"):
+    tb = traceback.format_exc()
+    _boot_log(where + ":\n" + tb)
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            f"Necoco Tailor Full 启动失败 / startup failed:\n\n{tb[-1800:]}\n\n日志 / log: {_STARTUP_LOG}",
+            "Necoco Tailor Full", 0x10)
+    except Exception:
+        pass
+    return tb
+
+
+_boot_log(f"python={sys.executable} | argv={sys.argv} | cwd={os.getcwd()}")
+try:
+    import queue
+    import threading
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
+    _boot_log("tkinter imported")
+    import nt_core as nt
+    _boot_log("nt_core imported")
+    import full_bridge as fb
+    _boot_log("imports ok")
+    import i18n
+except BaseException:
+    _boot_error("module import failed")
+    raise
+
+# (Chinese, English) labels for item states.
+STATUS_LABELS = {
+    "pending": ("待转换", "Pending"),
+    "built": ("已转换(UBE Tailor)", "Converted (UBE Tailor)"),
+    "done": ("已转换", "Converted"),
+    "converted": ("已转换", "Converted"),
+    "oldrim": ("旧版LE网格", "Old LE mesh"),
+    "missing": ("缺少网格", "Missing mesh"),
+    "head": ("头部件", "Head part"),
+}
+CBBE_LABELS = {
+    "mod": ("已有CBBE/3BA项目", "Existing CBBE/3BA project"),
+    "made": ("已生成CBBE项目", "CBBE project generated"),
+    "": ("需先生成CBBE项目", "Needs CBBE project"),
+}
+BODY_STATE_LABELS = {
+    "built": ("已构建", "Built"),
+    "fallback_native": ("回退原生UBE", "Native UBE fallback"),
+    "prepared": ("待构建", "Prepared (not built)"),
+}
 
 
 class App:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title(f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA → Necoco 一步转换")
+        _boot_log("Tk root created")
+        self.root.report_callback_exception = self._on_tk_error
         self.root.geometry("1300x840")
         self.root.minsize(1000, 660)
         try:
@@ -32,57 +113,95 @@ class App:
         except Exception:
             pass
         self.cfg = nt.ensure_config(nt.load_config())
+        self.lang = i18n.normalize_lang(self.cfg.get("language", "zh"))
+        nt.set_language(self.lang)
         self.items = []
         self.filtered = []
         self.manifest = {}
         self.q = queue.Queue()
         self.busy = False
+        self.task_cfg = None
         self.buttons = []
+        self._log_history = []
         self._build_ui()
+        _boot_log("UI built")
         nt.set_logger(lambda m: self.q.put(("log", str(m))))
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
-        self._log(f"Necoco Tailor Full {nt.VERSION} 已启动。")
-        self._log("CBBE/3BA 服装 → 完整 Necoco 一步转换（内置适配的 UBE Tailor 转换引擎，无需插件/ESP重定向）。")
-        self._log(f"MO2: {self.cfg['mo2_dir']} | profile: {self.cfg['profile']} | 输出组: {self.cfg['group']}")
+        self._log(self._t(f"Necoco Tailor Full {nt.VERSION} 已启动。", f"Necoco Tailor Full {nt.VERSION} started."))
+        self._log(self._t("CBBE/3BA 服装 → 完整 Necoco 一步转换（内置适配的 UBE Tailor 转换引擎，无需插件/ESP重定向）。",
+                          "CBBE/3BA outfits → complete Necoco in one step (adapted UBE Tailor engine; no plugin/ESP redirects)."))
+        self._log(self._t("自动裸体统一已启用：转换/构建/收集会自动生成并校验标准路径 + !UBE 路径的 UBE Necoco 裸体。",
+                          "Automatic body unification is enabled: convert/build/collect generates and validates the UBE Necoco body at the standard path and !UBE path."))
+        self._log(self._t(f"MO2: {self.cfg['mo2_dir']} | profile: {self.cfg['profile']} | 输出组: {self.cfg['group']}",
+                          f"MO2: {self.cfg['mo2_dir']} | profile: {self.cfg['profile']} | output group: {self.cfg['group']}"))
         self.root.after(250, self._auto_scan)
+        _boot_log("App initialised")
+
+    def _t(self, zh, en):
+        return i18n.choose(self.lang, zh, en)
+
+    def _on_tk_error(self, exc, val, tb):
+        text = "".join(traceback.format_exception(exc, val, tb))
+        _boot_log("Tk callback error:\n" + text)
+        try:
+            messagebox.showerror("Necoco Tailor Full", self._t(f"发生错误：{val}\n\n{text[-1200:]}",
+                                                               f"An error occurred: {val}\n\n{text[-1200:]}"))
+        except Exception:
+            pass
 
     def _build_ui(self):
+        self.root.title(self._t(
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA → Necoco 一步转换",
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA → Necoco one-step converter",
+        ))
         top = ttk.Frame(self.root, padding=(10, 8, 10, 4)); top.pack(fill="x")
-        ttk.Label(top, text="MO2 目录:").grid(row=0, column=0, sticky="w")
+        ttk.Label(top, text=self._t("MO2 目录:", "MO2 folder:")).grid(row=0, column=0, sticky="w")
         self.mo2_var = tk.StringVar(value=self.cfg.get("mo2_dir", ""))
-        ttk.Entry(top, textvariable=self.mo2_var, width=70).grid(row=0, column=1, sticky="we", padx=4)
+        ttk.Entry(top, textvariable=self.mo2_var, width=66).grid(row=0, column=1, sticky="we", padx=4)
         ttk.Label(top, text="Profile:").grid(row=0, column=2, sticky="e", padx=(10, 2))
         self.profile_var = tk.StringVar(value=self.cfg.get("profile", ""))
-        ttk.Entry(top, textvariable=self.profile_var, width=24).grid(row=0, column=3, sticky="w")
-        ttk.Label(top, text="（改 MO2/profile 后需重启工具）", foreground="#777").grid(row=0, column=4, sticky="w", padx=6)
-        ttk.Label(top, text="输出模组:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(top, textvariable=self.profile_var, width=22).grid(row=0, column=3, sticky="w")
+        ttk.Label(top, text=self._t("（改 MO2/profile 后需重启工具）", "(Restart the tool after changing MO2/profile)"),
+                  foreground="#777").grid(row=0, column=4, sticky="w", padx=6)
+        ttk.Label(top, text=self._t("语言:", "Language:")).grid(row=0, column=5, sticky="e", padx=(8, 2))
+        self.lang_var = tk.StringVar(value=i18n.label_for(self.lang))
+        self.lang_box = ttk.Combobox(top, textvariable=self.lang_var, values=[label for _code, label in i18n.SUPPORTED],
+                                     width=9, state="readonly")
+        self.lang_box.grid(row=0, column=6, sticky="w")
+        self.lang_box.bind("<<ComboboxSelected>>", self._on_language_change)
+        ttk.Label(top, text=self._t("输出模组:", "Output mod:")).grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.out_var = tk.StringVar(value=self.cfg.get("output_mod", "Necoco Tailor Full Output"))
         ttk.Entry(top, textvariable=self.out_var, width=38).grid(row=1, column=1, sticky="w", padx=4, pady=(6, 0))
-        self.info_var = tk.StringVar(value="尚未扫描。")
-        ttk.Label(top, textvariable=self.info_var, foreground="#444").grid(row=1, column=2, columnspan=3, sticky="w", pady=(6, 0))
+        self.info_var = tk.StringVar(value=self._t("尚未扫描。", "Not scanned yet."))
+        ttk.Label(top, textvariable=self.info_var, foreground="#444").grid(row=1, column=2, columnspan=5, sticky="w", pady=(6, 0))
         top.columnconfigure(1, weight=1)
 
         bar = ttk.Frame(self.root, padding=(10, 4, 10, 2)); bar.pack(fill="x")
-        ttk.Label(bar, text="筛选:").pack(side="left")
+        ttk.Label(bar, text=self._t("筛选:", "Filter:")).pack(side="left")
         self.filter_var = tk.StringVar()
         ent = ttk.Entry(bar, textvariable=self.filter_var, width=36); ent.pack(side="left", padx=4)
         ent.bind("<Return>", lambda e: self._apply_filter())
-        ttk.Button(bar, text="应用", command=self._apply_filter).pack(side="left", padx=2)
+        ttk.Button(bar, text=self._t("应用", "Apply"), command=self._apply_filter).pack(side="left", padx=2)
         self.only_cbbe = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text="只看已有 CBBE/3BA BodySlide 项目", variable=self.only_cbbe,
-                        command=self._apply_filter).pack(side="left", padx=(10, 2))
-        ttk.Button(bar, text="全选", command=self._select_all).pack(side="left", padx=(10, 2))
-        ttk.Button(bar, text="只选待处理", command=self._select_pending).pack(side="left", padx=2)
-        ttk.Button(bar, text="清除", command=lambda: self.tree.selection_remove(self.tree.selection())).pack(side="left", padx=2)
+        ttk.Checkbutton(bar, text=self._t("只看已有 CBBE/3BA BodySlide 项目", "Only show outfits with an existing CBBE/3BA BodySlide project"),
+                        variable=self.only_cbbe, command=self._apply_filter).pack(side="left", padx=(10, 2))
+        ttk.Button(bar, text=self._t("全选", "Select all"), command=self._select_all).pack(side="left", padx=(10, 2))
+        ttk.Button(bar, text=self._t("只选待处理", "Select pending only"), command=self._select_pending).pack(side="left", padx=2)
+        ttk.Button(bar, text=self._t("清除", "Clear"), command=lambda: self.tree.selection_remove(self.tree.selection())).pack(side="left", padx=2)
         self.count_var = tk.StringVar(value=""); ttk.Label(bar, textvariable=self.count_var, foreground="#555").pack(side="right")
 
         mid = ttk.Frame(self.root, padding=(10, 4, 10, 4)); mid.pack(fill="both", expand=True)
         cols = ("base", "plugin", "kind", "slots", "cbbe", "status")
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
-        for c, title, w, anchor in [("base", "服装 / 部件 Base", 430, "w"), ("plugin", "来源插件", 260, "w"),
-                                     ("kind", "类型", 80, "center"), ("slots", "槽位", 120, "center"),
-                                     ("cbbe", "CBBE/3BA 项目", 170, "center"), ("status", "状态", 130, "center")]:
+        for c, title, w, anchor in [
+            ("base", self._t("服装 / 部件 Base", "Outfit / part Base"), 430, "w"),
+            ("plugin", self._t("来源插件", "Source plugin"), 260, "w"),
+            ("kind", self._t("类型", "Type"), 80, "center"),
+            ("slots", self._t("槽位", "Slots"), 120, "center"),
+            ("cbbe", self._t("CBBE/3BA 项目", "CBBE/3BA project"), 180, "center"),
+            ("status", self._t("状态", "Status"), 150, "center"),
+        ]:
             self.tree.heading(c, text=title); self.tree.column(c, width=w, anchor=anchor, stretch=(c in ("base", "plugin")))
         vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
@@ -92,25 +211,70 @@ class App:
         self.tree.bind("<Double-1>", lambda e: self._on_double())
 
         act = ttk.Frame(self.root, padding=(10, 4, 10, 4)); act.pack(fill="x")
-        self.btn_scan = ttk.Button(act, text="① 扫描 CBBE/3BA 服装", command=self._scan)
+        self.btn_scan = ttk.Button(act, text=self._t("① 扫描 CBBE/3BA 服装", "① Scan CBBE/3BA outfits"), command=self._scan)
         self.btn_scan.pack(side="left", padx=3)
-        self.btn_all = ttk.Button(act, text="⚡ 一键转换筛选下全部待处理", command=lambda: self._convert(False))
+        self.btn_all = ttk.Button(act, text=self._t("⚡ 一键转换筛选下全部待处理", "⚡ Convert all pending in current filter"), command=lambda: self._convert(False))
         self.btn_all.pack(side="left", padx=3)
-        self.btn_sel = ttk.Button(act, text="转换选中", command=lambda: self._convert(True)); self.btn_sel.pack(side="left", padx=3)
-        self.btn_build = ttk.Button(act, text="② 自动构建 (需从 MO2 启动)", command=self._build); self.btn_build.pack(side="left", padx=(16, 3))
-        self.btn_collect = ttk.Button(act, text="收集 BodySlide 构建结果", command=self._collect); self.btn_collect.pack(side="left", padx=3)
-        self.btn_enable = ttk.Button(act, text="启用输出模组", command=self._enable); self.btn_enable.pack(side="left", padx=3)
-        self.btn_remove = ttk.Button(act, text="移除输出模组", command=self._remove); self.btn_remove.pack(side="left", padx=3)
+        self.btn_sel = ttk.Button(act, text=self._t("转换选中", "Convert selected"), command=lambda: self._convert(True)); self.btn_sel.pack(side="left", padx=3)
+        self.btn_build = ttk.Button(act, text=self._t("② 自动构建 (需从 MO2 启动)", "② Auto Build (launch from MO2)"), command=self._build); self.btn_build.pack(side="left", padx=(16, 3))
+        self.only_body = tk.BooleanVar(value=False)
+        ttk.Checkbutton(act, text=self._t("仅统一裸体", "Unified body only"), variable=self.only_body).pack(side="left", padx=(0, 3))
+        self.btn_collect = ttk.Button(act, text=self._t("收集 BodySlide 构建结果", "Collect BodySlide results"), command=self._collect); self.btn_collect.pack(side="left", padx=3)
+        self.btn_enable = ttk.Button(act, text=self._t("启用输出并统一裸体", "Enable output & unify body"), command=self._enable); self.btn_enable.pack(side="left", padx=3)
+        self.btn_remove = ttk.Button(act, text=self._t("移除输出模组", "Remove output mod"), command=self._remove); self.btn_remove.pack(side="left", padx=3)
         self.buttons = [self.btn_scan, self.btn_all, self.btn_sel, self.btn_build, self.btn_collect, self.btn_enable, self.btn_remove]
 
         prog = ttk.Frame(self.root, padding=(10, 0, 10, 4)); prog.pack(fill="x")
         self.progress = ttk.Progressbar(prog, mode="determinate"); self.progress.pack(fill="x")
-        logf = ttk.LabelFrame(self.root, text="日志 / 下一步提示", padding=(8, 4, 8, 6)); logf.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        logf = ttk.LabelFrame(self.root, text=self._t("日志 / 下一步提示", "Log / Next steps"), padding=(8, 4, 8, 6)); logf.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self.logbox = scrolledtext.ScrolledText(logf, height=12, font=("Consolas", 9), wrap="word"); self.logbox.pack(fill="both", expand=True)
         self.logbox.configure(state="disabled")
+        self.lang_box.configure(state=("disabled" if self.busy else "readonly"))
+
+    def _on_language_change(self, _event=None):
+        new_lang = i18n.code_for_label(self.lang_var.get(), self.lang)
+        if new_lang == self.lang:
+            return
+        if self.busy:
+            self.lang_var.set(i18n.label_for(self.lang))
+            messagebox.showinfo(self._t("语言", "Language"),
+                                self._t("请等待当前任务完成后再切换语言。", "Please wait for the current task to finish before changing the language."))
+            return
+        old_filter = self.filter_var.get()
+        old_only_cbbe = bool(self.only_cbbe.get())
+        old_only_body = bool(self.only_body.get())
+        old_info = self.info_var.get()
+        old_count = self.count_var.get()
+        old_history = list(self._log_history)
+        had_items = bool(self.items)
+        self.lang = new_lang
+        self.cfg["language"] = self.lang
+        nt.set_language(self.lang)
+        self._save_cfg()
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._build_ui()
+        self.filter_var.set(old_filter)
+        self.only_cbbe.set(old_only_cbbe)
+        self.only_body.set(old_only_body)
+        self.info_var.set(old_info)
+        if had_items:
+            self._apply_filter()
+        else:
+            self.count_var.set(old_count)
+        self.logbox.configure(state="normal")
+        for line in old_history:
+            self.logbox.insert("end", line + "\n")
+        self.logbox.see("end"); self.logbox.configure(state="disabled")
+        self._log_history = old_history
+        self._set_busy(False)
+        self._log(self._t("界面语言已切换为中文。", "Interface language switched to English."))
 
     def _log(self, msg):
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        self._log_history.append(line)
+        if len(self._log_history) > 3000:
+            self._log_history = self._log_history[-3000:]
         self.logbox.configure(state="normal"); self.logbox.insert("end", line + "\n"); self.logbox.see("end"); self.logbox.configure(state="disabled")
 
     def _poll(self):
@@ -131,6 +295,7 @@ class App:
             c["mo2_dir"] = self.mo2_var.get().strip(); c["mods_dir"] = str(Path(c["mo2_dir"]) / "mods")
         c["profile"] = self.profile_var.get().strip() or c.get("profile", "")
         c["output_mod"] = self.out_var.get().strip() or c.get("output_mod", "Necoco Tailor Full Output")
+        c["language"] = self.lang
         return c
 
     def _save_cfg(self):
@@ -144,14 +309,20 @@ class App:
                 b.configure(state=("normal" if not busy and nt.vfs_ready(self._ui_cfg()) else "disabled"))
             else:
                 b.configure(state="disabled" if busy else "normal")
+        try:
+            self.lang_box.configure(state=("disabled" if busy else "readonly"))
+        except Exception:
+            pass
 
     def _start(self, fn, kind):
         if self.busy: return
-        self._save_cfg(); self._set_busy(True); self.progress.configure(value=0); self.count_var.set("处理中…")
+        self.task_cfg = dict(self._save_cfg())
+        self._set_busy(True); self.progress.configure(value=0); self.count_var.set(self._t("处理中…", "Working…"))
         def runner():
             try:
                 p = fn(); p["kind"] = kind
             except Exception as e:
+                _boot_log(f"background {kind} error:\n" + traceback.format_exc())
                 p = {"kind": kind, "error": str(e)}; self.q.put(("log", traceback.format_exc()))
             self.q.put(("done", p))
         threading.Thread(target=runner, daemon=True).start()
@@ -159,47 +330,92 @@ class App:
     def _done(self, p):
         self._set_busy(False); kind = p.get("kind"); err = p.get("error")
         if err:
-            self._log("错误: " + err); messagebox.showerror("Necoco Tailor Full", err); return
+            self._log(self._t("错误: ", "Error: ") + err); messagebox.showerror("Necoco Tailor Full", err); return
         if kind == "scan":
             self.items = p["items"]; self.manifest = p["manifest"]; self._apply_filter()
-            self.info_var.set(p["info"]); self._log(f"扫描完成：显示 {len(self.filtered)} 项。")
+            self.info_var.set(p["info"]); self._log(self._t(f"扫描完成：显示 {len(self.filtered)} 项。", f"Scan complete: {len(self.filtered)} items shown."))
             if p.get("note"): self._log(p["note"])
         elif kind == "convert":
             ok, failed = p["ok"], p["failed"]
-            self._log(f"转换完成：{ok} 成功，{len(failed)} 失败。" + (f" 失败示例: {failed[:3]}" if failed else ""))
-            self.info_var.set(f"转换完成：{ok} 成功，{len(failed)} 失败。")
+            self._log(self._t(f"转换完成：{ok} 成功，{len(failed)} 失败。", f"Conversion complete: {ok} succeeded, {len(failed)} failed.")
+                         + (self._t(f" 失败示例: {failed[:3]}", f" Failed examples: {failed[:3]}") if failed else ""))
+            self.info_var.set(self._t(f"转换完成：{ok} 成功，{len(failed)} 失败。", f"Conversion complete: {ok} succeeded, {len(failed)} failed."))
+            if p.get("body_note"): self._log(p["body_note"])
             if p.get("enable_note"): self._log(p["enable_note"])
-            nxt = ("下一步：\n"
-                   "1) 重启 MO2（让新的输出模组进入虚拟文件系统）\n"
-                   "2) BodySlide 选组 '" + self._ui_cfg()["group"] + "' -> 勾 Build Morphs -> Batch Build\n"
-                   "3) 回工具点“收集 BodySlide 构建结果”\n\n"
-                   "若要自动构建：重启 MO2 后从 MO2 启动本工具，再点“自动构建”。\n"
-                   "BodySlide 只需构建 Necoco Full Conversions 组；这些项目直接覆盖原服装的 mesh 路径，不需要插件。")
+            enable_note = p.get("enable_note") or ""
+            enable_failed = any(k in enable_note for k in ("MO2 正在运行", "MO2 is running", "失败", "Failed", "failed", "not found", "拒绝"))
+            group = self._ui_cfg()["group"]
+            if enable_failed:
+                nxt = self._t(
+                    "⚠ 输出模组尚未置顶/冲突身体包尚未禁用，必须先完成：\n"
+                    "0) 关闭 MO2 -> 在工具里点“启用输出并统一裸体” -> 再重启 MO2\n"
+                    f"1) 从 MO2 启动本工具后点“自动构建”（已构建过服装时勾选“仅统一裸体”）或 BodySlide 选组 '{group}' Batch Build\n"
+                    "2) 自动构建后会收集；若手动构建，回工具点“收集 BodySlide 构建结果”\n\n"
+                    "组内已自动加入统一裸体项目（标准 FemaleBody + !UBE femalebody_tangent）。",
+                    "⚠ Output mod is not at the top / conflicting body mods are not disabled yet. Do this first:\n"
+                    "0) Close MO2 -> click 'Enable output & unify body' in this tool -> restart MO2\n"
+                    f"1) Launch this tool from MO2 and click 'Auto Build' (tick 'Unified body only' if outfits were already built), or select group '{group}' in BodySlide and Batch Build\n"
+                    "2) Auto Build collects automatically; for manual Batch Build, click 'Collect BodySlide results' here.\n\n"
+                    "The unified body projects (standard FemaleBody + !UBE femalebody_tangent) were added to the group automatically.",
+                )
+            else:
+                nxt = self._t(
+                    "下一步：\n"
+                    "1) 重启 MO2（让新的输出模组进入虚拟文件系统）\n"
+                    f"2) BodySlide 选组 '{group}' -> 勾 Build Morphs -> Batch Build\n"
+                    "3) 回工具点“收集 BodySlide 构建结果”\n\n"
+                    "组内已自动加入统一裸体项目（标准 FemaleBody + !UBE femalebody_tangent），构建后收集会把两套裸体文件写入输出模组并校验。\n"
+                    "若要自动构建：重启 MO2 后从 MO2 启动本工具，再点“自动构建”；已构建过服装时勾选“仅统一裸体”。",
+                    "Next steps:\n"
+                    "1) Restart MO2 (so the new output mod enters the virtual file system)\n"
+                    f"2) In BodySlide select group '{group}' -> tick Build Morphs -> Batch Build\n"
+                    "3) Return here and click 'Collect BodySlide results'\n\n"
+                    "The unified body projects (standard FemaleBody + !UBE femalebody_tangent) were added to the group; collection writes and validates both body paths.\n"
+                    "To use Auto Build: restart MO2, launch this tool from MO2 and click 'Auto Build'; tick 'Unified body only' if outfits were already built.",
+                )
             if ok:
-                self._log(nxt); messagebox.showinfo("转换完成", f"{ok} 项已转换为完整 Necoco 项目。\n\n" + nxt)
+                self._log(nxt)
+                body_txt = ("\n" + p["body_note"]) if p.get("body_note") else ""
+                enable_txt = ("\n" + enable_note) if enable_note else ""
+                text = self._t(f"{ok} 项已转换为完整 Necoco 项目。", f"{ok} item(s) converted to complete Necoco projects.") + f"{body_txt}{enable_txt}\n\n" + nxt
+                if enable_failed:
+                    messagebox.showwarning(self._t("转换完成，但还需要启用输出", "Conversion complete, but output still needs enabling"), text)
+                else:
+                    messagebox.showinfo(self._t("转换完成", "Conversion complete"), text)
         elif kind == "build":
             self._log(p.get("msg", "")); messagebox.showinfo("BodySlide", p.get("msg", ""))
             if p.get("ok"): self._scan(silent=True)
         elif kind in ("collect", "enable", "remove"):
-            self._log(p.get("msg", "")); messagebox.showinfo(kind, p.get("msg", ""))
+            self._log(p.get("msg", ""))
+            title = self._t({"collect": "收集结果", "enable": "启用输出", "remove": "移除输出模组"}[kind],
+                            {"collect": "Collect results", "enable": "Enable output", "remove": "Remove output mod"}[kind])
+            messagebox.showinfo(title, p.get("msg", ""))
             if kind == "remove": self._scan(silent=True)
 
     def _auto_scan(self):
         try:
             if Path(self._ui_cfg()["mo2_dir"]).is_dir(): self._scan()
-        except Exception: pass
+        except Exception:
+            _boot_log("auto_scan error:\n" + traceback.format_exc())
 
     def _scan(self, silent=False):
         if self.busy: return
         self._save_cfg()
         def work():
-            cfg = self._ui_cfg()
+            cfg = dict(self.task_cfg)
             fb.configure(cfg)
             items = fb.scan_cbbe()
             manifest = fb.manifest_items(cfg)
-            info = (f"待转换 {sum(1 for i in items if i['base'].lower() not in manifest and i.get('state')=='pending')} | "
-                    f"已有 CBBE/3BA 项目 {sum(1 for i in items if i.get('cbbe')=='mod')} | "
-                    f"已转换 {sum(1 for i in items if i['base'].lower() in manifest)} | 输出: {Path(nt.output_mod_dir(cfg)).name}")
+            bu = nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}
+            status = bu.get("status", "")
+            body_state = self._t(*BODY_STATE_LABELS[status]) if status in BODY_STATE_LABELS else (status or self._t("未准备", "Not prepared"))
+            n_pending = sum(1 for i in items if i['base'].lower() not in manifest and i.get('state') == 'pending')
+            n_cbbe = sum(1 for i in items if i.get('cbbe') == 'mod')
+            n_conv = sum(1 for i in items if i['base'].lower() in manifest)
+            info = self._t(
+                f"待转换 {n_pending} | 已有 CBBE/3BA 项目 {n_cbbe} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
+                f"Pending {n_pending} | With CBBE/3BA projects {n_cbbe} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
+            )
             return {"items": items, "manifest": manifest, "info": info}
         self._start(work, "scan")
 
@@ -214,11 +430,15 @@ class App:
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.filtered):
             conv = it["base"].lower() in self.manifest or it.get("_ours")
-            status = "已转换" if conv else STATUS_CN.get(it.get("state", ""), it.get("state", ""))
+            state = it.get("state", "")
+            status = self._t("已转换", "Converted") if conv else self._t(*STATUS_LABELS.get(state, (state, state)))
+            cbbe = self._t(*CBBE_LABELS.get(it.get("cbbe", ""), (it.get("cbbe", ""), it.get("cbbe", ""))))
             self.tree.insert("", "end", iid=str(i), values=(it["base"], it.get("plugin", ""), it.get("kind", ""),
-                                                             ",".join(map(str, it.get("slots") or [])),
-                                                             CBBE_CN.get(it.get("cbbe", ""), it.get("cbbe", "")), status))
-        self.count_var.set(f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {len(self.manifest)}")
+                                                             ",".join(map(str, it.get("slots") or [])), cbbe, status))
+        self.count_var.set(self._t(
+            f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {len(self.manifest)}",
+            f"Showing {len(self.filtered)} / {len(self.items)} | Converted {len(self.manifest)}",
+        ))
         self._set_busy(self.busy)
 
     def _selected(self):
@@ -231,55 +451,93 @@ class App:
         s = self._selected()
         if s:
             it = s[0]
-            messagebox.showinfo(it["base"], f"Base: {it['base']}\n来源: {it.get('plugin','')}\n类型: {it.get('kind')}\n槽位: {it.get('slots')}\n"
-                                            f"状态: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE项目: {it.get('set','')}")
+            messagebox.showinfo(it["base"], self._t(
+                f"Base: {it['base']}\n来源: {it.get('plugin','')}\n类型: {it.get('kind')}\n槽位: {it.get('slots')}\n"
+                f"状态: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE项目: {it.get('set','')}",
+                f"Base: {it['base']}\nSource: {it.get('plugin','')}\nType: {it.get('kind')}\nSlots: {it.get('slots')}\n"
+                f"State: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE project: {it.get('set','')}",
+            ))
 
     def _convert(self, selected_only):
         if self.busy: return
         if not self.items:
-            messagebox.showinfo("Necoco Tailor Full", "请先点“扫描 CBBE/3BA 服装”。"); return
+            messagebox.showinfo("Necoco Tailor Full", self._t("请先点“扫描 CBBE/3BA 服装”。", "Please click 'Scan CBBE/3BA outfits' first.")); return
         if selected_only:
             todo = [it for it in self._selected() if it["base"].lower() not in self.manifest]
             if not todo:
-                messagebox.showinfo("Necoco Tailor Full", "请先选择待转换的服装。"); return
+                messagebox.showinfo("Necoco Tailor Full", self._t("请先选择待转换的服装。", "Please select outfits to convert first.")); return
         else:
             todo = [it for it in self.filtered if it["base"].lower() not in self.manifest]
             if not todo:
-                messagebox.showinfo("Necoco Tailor Full", "当前筛选下没有待转换项。"); return
-        if not messagebox.askokcancel("确认转换", f"将把 {len(todo)} 个服装/部件直接转换为完整 Necoco 项目。\n"
-                                                   "这会在后台运行 UBE Tailor 转换引擎（顺序单线程，每项约 5–15 秒）。\n继续？"):
+                messagebox.showinfo("Necoco Tailor Full", self._t("当前筛选下没有待转换项。", "There are no pending items in the current filter.")); return
+        if not messagebox.askokcancel(self._t("确认转换", "Confirm conversion"), self._t(
+                f"将把 {len(todo)} 个服装/部件直接转换为完整 Necoco 项目。\n"
+                "这会在后台运行 UBE Tailor 转换引擎（顺序单线程，每项约 5–15 秒）。\n继续？",
+                f"Convert {len(todo)} outfit(s)/part(s) directly to complete Necoco projects.\n"
+                "The UBE Tailor conversion engine runs in the background (single-threaded, about 5–15 seconds per item).\nContinue?")):
             return
         self._save_cfg()
         by_base = {it["base"].lower(): it for it in todo}
         bases = [it["base"] for it in todo]
         def work():
-            cfg = self._ui_cfg()
+            cfg = dict(self.task_cfg)
             def progress(i, total, base, setname, err, lines):
-                self.q.put(("progress", (i - 1 if setname is None else i, total, f"转换 {i}/{total}: {base.split(chr(92))[-1]}")))
+                self.q.put(("progress", (i - 1 if setname is None else i, total,
+                                         self._t(f"转换 {i}/{total}: {base.split(chr(92))[-1]}",
+                                                 f"Converting {i}/{total}: {base.split(chr(92))[-1]}"))))
                 for l in (lines or [])[-3:]:
                     if l.startswith("   ") or l.startswith("=="): self.q.put(("log", "   " + l.strip()[:260]))
                 if err: self.q.put(("log", f"   !! {base}: {err}"))
             made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress)
+            body_note = ""
+            if cfg.get("unify_body", True):
+                try:
+                    res = nt.ensure_unified_body_project(cfg, nt.active_mods(cfg))
+                    body_note = res.get("message") or ""
+                except Exception as e:
+                    body_note = self._t(f"统一裸体项目准备失败: {e}", f"Failed to prepare unified body projects: {e}")
             note = ""
             try:
                 ok, msg = nt.try_enable_output_mod(cfg); note = msg
             except Exception as e:
-                note = f"启用输出模组失败: {e}"
-            self.q.put(("progress", (len(bases), len(bases), "转换完成")))
-            return {"ok": len(made), "failed": failed, "enable_note": note}
+                note = self._t(f"启用输出模组失败: {e}", f"Failed to enable output mod: {e}")
+            self.q.put(("progress", (len(bases), len(bases), self._t("转换完成", "Conversion complete"))))
+            return {"ok": len(made), "failed": failed, "enable_note": note, "body_note": body_note}
         self._start(work, "convert")
 
     def _build(self):
         cfg = self._ui_cfg()
         if not nt.vfs_ready(cfg):
-            messagebox.showinfo("自动构建需要从 MO2 启动",
+            messagebox.showinfo(self._t("自动构建需要从 MO2 启动", "Auto Build must be launched from MO2"), self._t(
                 "当前工具看不到 MO2 虚拟文件系统，不能直接安全地启动 BodySlide。\n\n"
                 "请先关闭 MO2、在工具里启用输出模组，然后重新启动 MO2，并从 MO2 启动本工具后再点“自动构建”。\n\n"
-                "或者直接：MO2 -> BodySlide -> 组 '" + cfg["group"] + "' -> 勾 Build Morphs -> Batch Build -> 回工具点收集。")
+                "或者直接：MO2 -> BodySlide -> 组 '" + cfg["group"] + "' -> 勾 Build Morphs -> Batch Build -> 回工具点收集。",
+                "This tool cannot see MO2's virtual file system, so it cannot safely launch BodySlide.\n\n"
+                "Close MO2, enable the output mod in this tool, restart MO2 and launch this tool from MO2, then click 'Auto Build'.\n\n"
+                "Alternatively: MO2 -> BodySlide -> group '" + cfg["group"] + "' -> tick Build Morphs -> Batch Build -> click Collect here."))
             return
+        only_body = bool(self.only_body.get())
+        if not only_body:
+            try:
+                n_items = len((nt.load_manifest(nt.output_mod_dir(cfg)).get("items") or {}))
+            except Exception:
+                n_items = 0
+            if n_items >= 100:
+                if not messagebox.askokcancel(self._t("完整组构建（可能很久）", "Full group build (may take a long time)"), self._t(
+                        f"将重建整个组 '{cfg['group']}'（约 {n_items + 2} 项，含全部服装和统一裸体）。\n"
+                        "这可能需要几十分钟甚至更久。\n\n"
+                        "如果服装已经构建过、现在只想统一裸体，请点“取消”，\n"
+                        "勾选旁边的“仅统一裸体”后再点自动构建（只需几秒）。\n\n"
+                        "仍要继续完整构建吗？",
+                        f"Rebuild the entire group '{cfg['group']}' (about {n_items + 2} items, all outfits plus the unified body).\n"
+                        "This may take tens of minutes or longer.\n\n"
+                        "If outfits were already built and you only want to unify the body, click Cancel,\n"
+                        "tick 'Unified body only' and click Auto Build again (takes only a few seconds).\n\n"
+                        "Continue with the full build?")):
+                    return
         def work():
-            cfg2 = self._ui_cfg(); mods = nt.active_mods(cfg2)
-            ok, msg = nt.run_bodyslide_build(cfg2, mods)
+            cfg2 = dict(self.task_cfg); mods = nt.active_mods(cfg2)
+            ok, msg = nt.run_bodyslide_build(cfg2, mods, timeout=(600 if only_body else 7200), body_only=only_body)
             if ok:
                 n, msgs = nt.collect_built_outputs(cfg2, mods); msg += "\n" + "\n".join(msgs)
             return {"ok": ok, "msg": msg}
@@ -287,23 +545,35 @@ class App:
 
     def _collect(self):
         def work():
-            cfg = self._ui_cfg(); n, msgs = nt.collect_built_outputs(cfg, nt.active_mods(cfg))
+            cfg = dict(self.task_cfg); n, msgs = nt.collect_built_outputs(cfg, nt.active_mods(cfg))
             return {"msg": "\n".join(msgs)}
         self._start(work, "collect")
 
     def _enable(self):
         def work():
-            ok, msg = nt.try_enable_output_mod(self._ui_cfg()); return {"msg": msg}
+            cfg = dict(self.task_cfg)
+            msgs = []
+            if cfg.get("unify_body", True):
+                res = nt.ensure_unified_body_project(cfg, nt.active_mods(cfg))
+                msgs.append(res.get("message") or "")
+            ok, msg = nt.try_enable_output_mod(cfg)
+            msgs.append(msg)
+            return {"msg": "\n".join(m for m in msgs if m)}
         self._start(work, "enable")
 
     def _remove(self):
-        if not messagebox.askokcancel("移除输出模组", "将移除 Necoco Tailor Full Output 并备份到工具 backups；原始模组不受影响。继续？"): return
+        if not messagebox.askokcancel(self._t("移除输出模组", "Remove output mod"), self._t(
+                "将移除 Necoco Tailor Full Output 并备份到工具 backups；原始模组不受影响。继续？",
+                "Remove 'Necoco Tailor Full Output' and back it up to the tool's backups folder; original mods are untouched. Continue?")):
+            return
         def work():
-            ok, msg = nt.remove_output_mod(self._ui_cfg()); return {"msg": msg}
+            ok, msg = nt.remove_output_mod(dict(self.task_cfg)); return {"msg": msg}
         self._start(work, "remove")
 
     def _close(self):
-        if self.busy and not messagebox.askokcancel("退出", "后台任务仍在运行，确定退出？"): return
+        if self.busy and not messagebox.askokcancel(self._t("退出", "Exit"),
+                                                    self._t("后台任务仍在运行，确定退出？", "A background task is still running. Exit anyway?")):
+            return
         try: self._save_cfg()
         except Exception: pass
         self.root.destroy()
@@ -312,4 +582,12 @@ class App:
 
 
 if __name__ == "__main__":
-    App().run()
+    try:
+        _boot_log("creating App")
+        _app = App()
+        _boot_log("App created; entering mainloop")
+        _app.run()
+        _boot_log("mainloop finished")
+    except BaseException:
+        _boot_error("handled startup error")
+        raise

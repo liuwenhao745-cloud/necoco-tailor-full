@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Necoco Tailor core: scan UBE outfits, convert them into full Necoco projects.
+"""Necoco Tailor core: output manifest, BodySlide build/collect, and body unification.
 
-Inspired by Desertravel's UBE Tailor (GPLv3).  Unlike UBE Tailor, this tool does
-not convert CBBE/3BA to UBE: it starts from clothing that is already UBE and
-gives it the full Necoco body slider set (including the community sliders and
-the Necoco Match residuals) by transferring the Necoco body's slider deltas to
-the outfit vertices (k-nearest neighbours / inverse-distance weighting).
+The CBBE/3BA -> Necoco conversion itself is driven by full_bridge/ubecore; this
+module owns the output-mod manifest, BodySlide group build/collection, MO2
+priority handling, and (since 0.2.0) automatic generation and collection of the
+unified UBE Necoco naked body.
 
-Version 0.1.0 - 2026-12-24
+Version 0.2.0 - 2026-12-28
 """
 from __future__ import annotations
 
@@ -31,15 +30,34 @@ from typing import Callable, Iterable, Optional
 
 import numpy as np
 
+from i18n import choose as _choose, normalize_lang
 
-VERSION = "0.1.0"
+
+VERSION = "0.2.0"
 TOOL_DIR = Path(__file__).resolve().parent
 LOG = print
+LANGUAGE = "zh"
 
-GROUP_MAIN = "Necoco Auto Conversions"
+GROUP_MAIN = "Necoco Full Conversions"
 EXTRA_GROUPS = ["UBE", "UBE Female"]
 NEW_PREFIX = "Necoco Auto - "
 OSD_MAGIC = b"\x00DSO"
+UNIFIED_BODY_PREFIX = "Necoco Unified Body"
+UNIFIED_BODY_FOLDER = "Necoco Unified Body"
+UNIFIED_BODY_TARGETS = (
+    {
+        "key": "ube",
+        "set_name": "Necoco Unified Body - UBE",
+        "output_path": "Meshes\\!UBE\\Body",
+        "output_file": "femalebody_tangent",
+    },
+    {
+        "key": "standard",
+        "set_name": "Necoco Unified Body - Standard",
+        "output_path": "Meshes\\Actors\\Character\\Character Assets",
+        "output_file": "FemaleBody",
+    },
+)
 
 
 # --------------------------------------------------------------------------
@@ -50,12 +68,20 @@ DEFAULT_CONFIG = {
     "profile": "JueLunV6.1 -VC",
     "mods_dir": "",
     "mo2_ini": "",
-    "output_mod": "Necoco Tailor Output",
-    "group": GROUP_MAIN,
+    "language": "zh",
+    "output_mod": "Necoco Tailor Full Output",
+    "group": "Necoco Full Conversions",
     "extra_groups": EXTRA_GROUPS,
     "body_mod": "Necoco Body for UBE 2.0 - Standalone Repack - Regular UBE Outfits, Gloves and Shoes Fit",
     "body_osp": "UBE SE 2.0 - Necoco Body.osp",
     "body_set": "UBE SE 2.0 - Necoco Body",
+    "unify_body": True,
+    "body_fallback_mod": "UBE 2.0 1",
+    "body_fallback_to_native": True,
+    "body_group": "Necoco Unified Body",
+    "build_output_mods": ["缓存文件-bodyslide"],
+    "disable_conflicting_body_mods": True,
+    "body_conflict_mods": ["CoS-Body-Package-Necoco-001"],
     "match_cutoff": 6.0,
     "knn_k": 8,
     "include_partial": True,
@@ -74,6 +100,20 @@ def log(msg: str = ""):
         LOG(msg)
     except Exception:
         print(msg)
+
+
+def set_language(lang: str):
+    """Set the language used by user-facing core messages (zh / en)."""
+    global LANGUAGE
+    LANGUAGE = normalize_lang(lang)
+
+
+def get_language() -> str:
+    return LANGUAGE
+
+
+def _L(zh: str, en: str) -> str:
+    return _choose(LANGUAGE, zh, en)
 
 
 def default_paths() -> tuple[Path, Path]:
@@ -176,29 +216,215 @@ def mo2_running() -> bool:
         return False
 
 
-def try_enable_output_mod(cfg: dict) -> tuple[bool, str]:
-    """Insert +<output mod> at the top of the selected profile's modlist."""
+BODY_PRIORITY_STATE_NAME = "body_unify_priority_state.json"
+
+
+def _priority_state_path() -> Path:
+    _, bdir = default_paths()
+    return bdir / BODY_PRIORITY_STATE_NAME
+
+
+def _load_priority_state() -> dict:
+    p = _priority_state_path()
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+def _save_priority_state(state: dict):
+    p = _priority_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _modlist_top_index(lines: list[str]) -> int:
+    """Index of the first regular mod line (MO2 writes highest priority first)."""
+    pos = 0
+    while pos < len(lines) and (not lines[pos].strip() or lines[pos].lstrip().startswith("#")):
+        pos += 1
+    return pos
+
+
+def _disable_mod_in_lines(lines: list[str], name: str) -> bool:
+    target = "+" + name
+    changed = False
+    for i, ln in enumerate(lines):
+        if ln.strip() == target:
+            lines[i] = "-" + name
+            changed = True
+    return changed
+
+
+def _enable_mod_in_lines(lines: list[str], name: str) -> bool:
+    target = "-" + name
+    for i, ln in enumerate(lines):
+        if ln.strip() == target:
+            lines[i] = "+" + name
+            return True
+    return False
+
+
+def _backup_modlist(ml: Path, label: str) -> Path:
+    _, bdir = default_paths()
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bp = bdir / f"modlist before {label} {stamp}.txt"
+    n = 1
+    while bp.exists():
+        bp = bdir / f"modlist before {label} {stamp}-{n}.txt"
+        n += 1
+    shutil.copy2(ml, bp)
+    return bp
+
+
+def _body_conflict_names(cfg: dict) -> list[str]:
+    if not cfg.get("unify_body", True) or not cfg.get("disable_conflicting_body_mods", True):
+        return []
+    return [str(x) for x in (cfg.get("body_conflict_mods") or []) if str(x).strip()]
+
+
+def _modlist_priority_ready(cfg: dict) -> tuple[bool, str]:
+    """Read-only check: output mod is the first regular mod and conflict packs are disabled."""
     out_name = cfg["output_mod"]
     ml = Path(cfg["mo2_dir"]) / "profiles" / cfg["profile"] / "modlist.txt"
     if not ml.exists():
-        return False, f"modlist not found: {ml}"
+        return False, _L(f"modlist 不存在: {ml}", f"modlist not found: {ml}")
+    lines = ml.read_text(encoding="utf-8-sig").splitlines()
+    top = _modlist_top_index(lines)
+    first = next((ln.strip() for ln in lines[top:] if ln.strip() and not ln.lstrip().startswith("#")), "")
+    if first != f"+{out_name}":
+        return False, _L(
+            f"输出模组 +{out_name} 尚未位于 modlist 顶部（当前首个模组: {first or '无'}）",
+            f"output mod +{out_name} is not at the top of modlist (first mod: {first or 'none'})",
+        )
+    enabled_conflicts = []
+    for name in _body_conflict_names(cfg):
+        if any(ln.strip() == f"+{name}" for ln in lines):
+            enabled_conflicts.append(name)
+    if enabled_conflicts:
+        return False, _L("冲突身体包仍启用: ", "conflicting body mods still enabled: ") + ", ".join(enabled_conflicts)
+    return True, _L(
+        f"+{out_name} 已在 modlist 顶部，冲突身体包已禁用",
+        f"+{out_name} is at the top of modlist and conflicting body mods are disabled",
+    )
+
+
+def _restore_priority_lines(cfg: dict, lines: list[str]) -> list[str]:
+    """Re-enable conflict body mods that this tool disabled for this output mod."""
+    state = _load_priority_state()
+    if state.get("output_mod") != cfg.get("output_mod"):
+        return []
+    ml = Path(cfg["mo2_dir"]) / "profiles" / cfg["profile"] / "modlist.txt"
+    try:
+        ml_norm = os.path.normcase(str(ml.resolve()))
+        if state.get("modlist") and os.path.normcase(str(Path(state["modlist"]).resolve())) != ml_norm:
+            return []
+        if state.get("profile") and state["profile"] != cfg.get("profile"):
+            return []
+        if state.get("mo2_dir") and os.path.normcase(str(Path(state["mo2_dir"]).resolve())) != os.path.normcase(str(Path(cfg["mo2_dir"]).resolve())):
+            return []
+    except OSError:
+        return []
+    restored: list[str] = []
+    for name in state.get("disabled") or []:
+        if _enable_mod_in_lines(lines, name):
+            restored.append(name)
+    return restored
+
+
+def try_enable_output_mod(cfg: dict) -> tuple[bool, str]:
+    """Put the output mod at the top of the profile and disable conflicting body packs.
+
+    MO2 writes modlist.txt from highest to lowest priority, so the output mod goes
+    immediately after the header comments.  The output mod is moved even when it
+    was already enabled lower down the list.  Conflict mods are only changed when
+    unify_body + disable_conflicting_body_mods are enabled; the original modlist
+    is backed up and the disabled names are recorded for rollback.
+    """
+    out_name = cfg["output_mod"]
+    ml = Path(cfg["mo2_dir"]) / "profiles" / cfg["profile"] / "modlist.txt"
+    if not ml.exists():
+        return False, _L(f"modlist 不存在: {ml}", f"modlist not found: {ml}")
     if mo2_running():
-        return False, "MO2 正在运行：请关闭 MO2 后在工具里点“启用输出模组”，或在 MO2 里手动启用它并置顶。"
+        ready, why = _modlist_priority_ready(cfg)
+        if ready:
+            return True, why + _L("；MO2 运行中，不需要改动 modlist。", "; MO2 is running, no modlist change is needed.")
+        conflicts = _body_conflict_names(cfg)
+        extra = (_L("，并禁用冲突身体包 ", ", and disable conflicting body mods ") + " / ".join(conflicts)) if conflicts else ""
+        return False, _L(
+            "MO2 正在运行：请关闭 MO2 后在工具里点“启用输出并统一裸体”，"
+            f"或在 MO2 里手动把 +{out_name} 放到最上方{extra}。",
+            "MO2 is running: close MO2 and click 'Enable output & unify body' in this tool, "
+            f"or manually move +{out_name} to the top in MO2{extra}.",
+        )
     text = ml.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
-    if f"+{out_name}" in lines:
-        return True, f"输出模组已在 modlist 中启用：+{out_name}"
-    # remove any disabled copy, then insert after the header lines
-    lines = [ln for ln in lines if ln not in (f"-{out_name}", f"+{out_name}")]
-    pos = 0
-    while pos < len(lines) and (lines[pos].startswith("#") or not lines[pos].strip()):
-        pos += 1
-    lines.insert(pos, f"+{out_name}")
-    _, bdir = default_paths()
-    bdir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ml, bdir / f"modlist before {out_name} {time.strftime('%Y%m%d-%H%M%S')}.txt")
-    ml.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-    return True, f"已在 modlist 顶部启用 +{out_name}（已备份原 modlist）"
+    top = _modlist_top_index(lines)
+    lines = [ln for ln in lines if ln.strip() not in (f"+{out_name}", f"-{out_name}")]
+    top = min(top, len(lines))
+    lines.insert(top, f"+{out_name}")
+    conflict_names = _body_conflict_names(cfg)
+    newly_disabled: list[str] = []
+    for name in conflict_names:
+        if _disable_mod_in_lines(lines, name):
+            newly_disabled.append(name)
+    new_text = "\n".join(lines) + "\n"
+    old_norm = text.replace("\r\n", "\n").rstrip("\n")
+    changed = new_text.rstrip("\n") != old_norm
+    backup: Optional[Path] = None
+    if changed:
+        backup = _backup_modlist(ml, "body-unify")
+        ml.write_text(new_text, encoding="utf-8-sig")
+        state = _load_priority_state()
+        if (state.get("output_mod") != out_name
+                or (state.get("profile") and state.get("profile") != cfg.get("profile"))
+                or (state.get("modlist") and os.path.normcase(str(Path(state["modlist"]).resolve())) != os.path.normcase(str(ml.resolve())))):
+            state = {"output_mod": out_name, "disabled": []}
+        disabled = list(state.get("disabled") or [])
+        for name in newly_disabled:
+            if name not in disabled:
+                disabled.append(name)
+        state.update({
+            "output_mod": out_name,
+            "mo2_dir": str(cfg["mo2_dir"]),
+            "profile": cfg.get("profile", ""),
+            "modlist": str(ml.resolve()),
+            "disabled": disabled,
+            "last_backup": str(backup),
+            "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        _save_priority_state(state)
+        try:
+            if manifest_path(output_mod_dir(cfg)).exists():
+                mf = load_manifest(output_mod_dir(cfg))
+                b = mf.get("body_unify") if isinstance(mf.get("body_unify"), dict) else {}
+                b["priority"] = {
+                    "output_mod": out_name,
+                    "disabled": disabled,
+                    "last_backup": str(backup),
+                    "updated": state["updated"],
+                }
+                mf["body_unify"] = b
+                mf["updated"] = state["updated"]
+                write_manifest(output_mod_dir(cfg), mf)
+        except Exception:
+            pass
+    disabled_now = [n for n in conflict_names if any(ln.strip() == f"-{n}" for ln in lines)]
+    if changed:
+        msg = _L(
+            f"已在 modlist 顶部启用 +{out_name}（原 modlist 已备份：{backup.name}）",
+            f"enabled +{out_name} at the top of modlist (original modlist backed up: {backup.name})",
+        )
+    else:
+        msg = _L(f"+{out_name} 已在 modlist 顶部，无需改动", f"+{out_name} is already at the top of modlist; no change needed")
+    if disabled_now:
+        msg += _L("；冲突身体包已禁用: ", "; conflicting body mods disabled: ") + ", ".join(disabled_now)
+    return True, msg
 
 
 # --------------------------------------------------------------------------
@@ -876,8 +1102,47 @@ def write_group(out_mod_dir: Path, member: str, cfg: dict):
         ge = ET.SubElement(root, "Group", {"name": g})
         members = set(existing.get(g, set()))
         members.add(member)
-        for m in sorted(members, key=str.lower):
+        # Build the unified body first in a full group build, so a very long
+        # clothing rebuild or a timeout cannot leave the naked body unbuilt.
+        for m in sorted(members, key=lambda n: (0 if n.startswith(UNIFIED_BODY_PREFIX) else 1, n.lower())):
             ET.SubElement(ge, "Member", {"name": m})
+    ET.indent(root, space="    ")
+    ET.ElementTree(root).write(gp, encoding="utf-8", xml_declaration=True)
+
+
+def remove_group_member(out_mod_dir: Path, member: str) -> bool:
+    """Remove `member` from every SliderGroups XML in the output mod."""
+    gdir = out_mod_dir / "CalienteTools/BodySlide/SliderGroups"
+    if not gdir.is_dir():
+        return False
+    changed_any = False
+    for gp in sorted(gdir.glob("*.xml")):
+        try:
+            root = ET.parse(gp).getroot()
+        except Exception:
+            continue
+        changed = False
+        for g in root.findall("Group"):
+            for m in list(g.findall("Member")):
+                if m.get("name", "") == member:
+                    g.remove(m)
+                    changed = True
+        if changed:
+            ET.indent(root, space="    ")
+            ET.ElementTree(root).write(gp, encoding="utf-8", xml_declaration=True)
+            changed_any = True
+    return changed_any
+
+
+def write_exact_group(out_mod_dir: Path, group: str, members: Iterable[str]):
+    """Write a SliderGroup file containing exactly `members`."""
+    gp = out_mod_dir / "CalienteTools/BodySlide/SliderGroups" / (safe_name(group) + ".xml")
+    gp.parent.mkdir(parents=True, exist_ok=True)
+    root = ET.Element("SliderGroups")
+    ge = ET.SubElement(root, "Group", {"name": group})
+    for m in sorted({str(x) for x in members if str(x)},
+                    key=lambda n: (0 if n.startswith(UNIFIED_BODY_PREFIX) else 1, n.lower())):
+        ET.SubElement(ge, "Member", {"name": m})
     ET.indent(root, space="    ")
     ET.ElementTree(root).write(gp, encoding="utf-8", xml_declaration=True)
 
@@ -907,6 +1172,295 @@ def output_mod_dir(cfg: dict) -> Path:
     return Path(cfg["mods_dir"]) / cfg["output_mod"]
 
 
+def _mesh_rel(output_path: str, output_file: str) -> str:
+    p = _norm_path(output_path)
+    if not p.lower().startswith("meshes\\"):
+        p = "meshes\\" + p
+    return p.rstrip("\\") + "\\" + output_file
+
+
+def _path_under(root: Path, rel: str) -> Path:
+    return root.joinpath(*[p for p in _norm_path(rel).split("\\") if p])
+
+
+def unified_body_targets() -> list[dict]:
+    """The two naked-body destinations that must contain the same UBE Necoco body."""
+    out: list[dict] = []
+    for t in UNIFIED_BODY_TARGETS:
+        base_rel = _mesh_rel(t["output_path"], t["output_file"])
+        out.append({
+            **t,
+            "base_rel": base_rel,
+            "files": [base_rel + "_0.nif", base_rel + "_1.nif", base_rel + ".tri"],
+        })
+    return out
+
+
+def _matches_unified_body_target(output_path: str, output_file: str, specs: Optional[list[dict]] = None) -> bool:
+    try:
+        base = _mesh_rel(output_path or "", output_file or "").lower()
+    except Exception:
+        return False
+    targets = specs or unified_body_targets()
+    return base in {t["base_rel"].lower() for t in targets}
+
+
+def _unified_body_source_fingerprint(osp_path: Path, shape_dir: Path) -> str:
+    h = hashlib.sha1()
+    for tag in (VERSION, UNIFIED_BODY_FOLDER, "v1"):
+        h.update(tag.encode("utf-8"))
+    files = [osp_path] + sorted([p for p in shape_dir.rglob("*") if p.is_file()], key=lambda p: str(p).lower())
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        h.update(str(p.relative_to(shape_dir).as_posix() if p != osp_path else p.name).encode("utf-8"))
+        h.update(str(st.st_size).encode("ascii"))
+        h.update(str(st.st_mtime_ns).encode("ascii"))
+    return h.hexdigest()
+
+
+def ensure_unified_body_project(cfg: dict, mods: Optional[list[str]] = None, log=log) -> dict:
+    """Generate the two BodySlide projects that build the unified UBE Necoco naked body.
+
+    Both projects are copied from the configured Necoco body OSP, keep its full
+    slider set / OSD data and are added to the conversion SliderGroup.  Old
+    converted projects that wrote the global FemaleBody path are taken out of
+    the group and marked as superseded so they cannot overwrite the unified body
+    during a group build or collection pass.
+    """
+    if not cfg.get("unify_body", True):
+        return {"ok": True, "skipped": True, "prepared": False,
+                "message": _L("裸体统一已关闭（unify_body=false）。", "Body unification is disabled (unify_body=false)."),
+                "projects": [], "target_files": []}
+    out_dir = output_mod_dir(cfg)
+    try:
+        if mods is None:
+            mods = active_mods(cfg)
+        osp_path = find_body_project(cfg, mods)
+        root = ET.parse(osp_path).getroot()
+        base = root.find("SliderSet")
+        if base is None:
+            raise ValueError(f"no SliderSet in {osp_path}")
+        src_folder = (base.findtext("DataFolder") or "").strip()
+        src_nif_name = (base.findtext("SourceFile") or "").strip()
+        src_shape_dir = osp_path.parent.parent / "ShapeData" / src_folder
+        src_nif_path = src_shape_dir / src_nif_name
+        if not src_nif_path.is_file():
+            raise FileNotFoundError(f"Necoco body NIF not found: {src_nif_path}")
+        shape_el = base.find("Shape")
+        shape_name = ((shape_el.get("target") or shape_el.text or "").strip()
+                      if shape_el is not None else "") or "BaseShape"
+        try:
+            target_shapes = _inspect_nif_shapes(src_nif_path)
+            target_shape = next((s for s in target_shapes if s["name"].lower() == shape_name.lower()), None)
+            expected_verts = int(target_shape["verts"]) if target_shape else 0
+        except Exception as e:
+            log(_L(f"[warn] 无法读取目标裸体顶点数（将跳过精确顶点校验）: {e}",
+                   f"[warn] could not read target body vertex count (exact vertex check skipped): {e}"))
+            expected_verts = 0
+        specs = unified_body_targets()
+        new_set_names = {s["set_name"] for s in specs}
+        bs_dir = out_dir / "CalienteTools/BodySlide"
+        shape_out_dir = bs_dir / "ShapeData" / UNIFIED_BODY_FOLDER
+        ss_dir = bs_dir / "SliderSets"
+        ss_dir.mkdir(parents=True, exist_ok=True)
+        fingerprint = _unified_body_source_fingerprint(osp_path, src_shape_dir)
+        mf = load_manifest(out_dir)
+        prev = mf.get("body_unify") if isinstance(mf.get("body_unify"), dict) else {}
+        source_files = [p for p in src_shape_dir.rglob("*") if p.is_file()]
+        unchanged = (
+            prev.get("fingerprint") == fingerprint
+            and all((ss_dir / (safe_name(s["set_name"]) + ".osp")).is_file() for s in specs)
+            and all((shape_out_dir / p.relative_to(src_shape_dir)).is_file() for p in source_files)
+        )
+
+        # Find old global-body projects/manifest items that must no longer win.
+        old_item_keys: list[str] = []
+        old_set_names: set[str] = set()
+        for key, it in (mf.get("items") or {}).items():
+            if not isinstance(it, dict):
+                continue
+            if _matches_unified_body_target(it.get("output_path") or "", it.get("output_file") or "", specs):
+                old_item_keys.append(key)
+                sn = (it.get("set_name") or "").strip()
+                if sn and sn not in new_set_names:
+                    old_set_names.add(sn)
+        for p in sorted(ss_dir.glob("*.osp")):
+            stem_low = p.stem.lower()
+            if p.stem in new_set_names or ("femalebody" not in stem_low and "unified body" not in stem_low):
+                continue
+            try:
+                r = ET.parse(p).getroot()
+                s = r.find("SliderSet")
+                if s is None:
+                    continue
+                if _matches_unified_body_target(s.findtext("OutputPath") or "", s.findtext("OutputFile") or "", specs):
+                    sn = (s.get("name") or "").strip()
+                    if sn and sn not in new_set_names:
+                        old_set_names.add(sn)
+            except Exception:
+                continue
+
+        prepared = False
+        if not unchanged:
+            shape_out_dir.mkdir(parents=True, exist_ok=True)
+            for p in source_files:
+                rel = p.relative_to(src_shape_dir)
+                dst = shape_out_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not dst.exists() or dst.read_bytes() != p.read_bytes():
+                    shutil.copy2(p, dst)
+            for spec in specs:
+                new_root = copy.deepcopy(root)
+                set_el = new_root.find("SliderSet")
+                if set_el is None:
+                    raise ValueError("copied body OSP has no SliderSet")
+                set_el.set("name", spec["set_name"])
+                df = set_el.find("DataFolder")
+                if df is None:
+                    df = ET.SubElement(set_el, "DataFolder")
+                df.text = UNIFIED_BODY_FOLDER
+                op = set_el.find("OutputPath")
+                if op is None:
+                    op = ET.SubElement(set_el, "OutputPath")
+                op.text = spec["output_path"]
+                of = set_el.find("OutputFile")
+                if of is None:
+                    of = ET.SubElement(set_el, "OutputFile")
+                of.text = spec["output_file"]
+                of.set("GenWeights", "true")
+                of.set("PreventMorphFile", "false")
+                ET.indent(new_root, space="    ")
+                ET.ElementTree(new_root).write(ss_dir / (safe_name(spec["set_name"]) + ".osp"),
+                                               encoding="utf-8", xml_declaration=True)
+            prepared = True
+            prepared_epoch = time.time()
+        else:
+            try:
+                prepared_epoch = float(prev.get("prepared_epoch") or time.time())
+            except Exception:
+                prepared_epoch = time.time()
+
+        # Ensure group membership, then remove superseded body projects.
+        for spec in specs:
+            write_group(out_dir, spec["set_name"], cfg)
+        body_group = cfg.get("body_group") or "Necoco Unified Body"
+        write_exact_group(out_dir, body_group, [s["set_name"] for s in specs])
+        for old_name in old_set_names:
+            remove_group_member(out_dir, old_name)
+
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        newly_marked = False
+        for key in old_item_keys:
+            it = mf["items"][key]
+            if not it.get("superseded_by_unified_body"):
+                newly_marked = True
+            it["superseded_by_unified_body"] = True
+            it["superseded_by"] = "unified_body"
+            it.setdefault("superseded_at", now)
+
+        # Move superseded global FemaleBody OSPs out of SliderSets so BodySlide's
+        # "Batch Build All" / manual selection cannot rebuild the old body.
+        archived_osps: list[str] = []
+        for old_name in sorted(old_set_names):
+            old_osp = ss_dir / (safe_name(old_name) + ".osp")
+            if not old_osp.is_file():
+                continue
+            if not archived_osps:
+                _, bdir = default_paths()
+                bdir.mkdir(parents=True, exist_ok=True)
+                arch_dir = bdir / ("superseded femalebody projects " + time.strftime("%Y%m%d-%H%M%S"))
+                n = 1
+                while arch_dir.exists():
+                    arch_dir = bdir / ("superseded femalebody projects " + time.strftime("%Y%m%d-%H%M%S") + f"-{n}")
+                    n += 1
+                arch_dir.mkdir(parents=True, exist_ok=True)
+            dest = arch_dir / old_osp.name
+            try:
+                shutil.move(str(old_osp), str(dest))
+                archived_osps.append(str(dest))
+            except OSError as e:
+                log(_L(f"[warn] 无法移走旧全局 FemaleBody 项目 {old_osp.name}: {e}",
+                       f"[warn] could not archive old global FemaleBody project {old_osp.name}: {e}"))
+        if archived_osps:
+            log(_L("统一裸体工程: 已封存旧的全局 FemaleBody 项目 -> ", "Unified body: archived old global FemaleBody projects -> ")
+                + ", ".join(os.path.basename(p) for p in archived_osps))
+
+        if unchanged:
+            state = dict(prev)
+        else:
+            state = {}
+            if isinstance(prev.get("priority"), dict):
+                state["priority"] = prev["priority"]
+            state.update({
+                "status": "prepared",
+                "files": {},
+                "built_at": None,
+                "built_epoch": None,
+                "finalized_at": None,
+                "fallback_used": False,
+            })
+        projects = [{
+            "key": s["key"],
+            "set_name": s["set_name"],
+            "osp": str((bs_dir / "SliderSets" / (safe_name(s["set_name"]) + ".osp")).relative_to(out_dir)).replace("\\", "/"),
+            "output_path": s["output_path"],
+            "output_file": s["output_file"],
+            "files": s["files"],
+        } for s in specs]
+        state.update({
+            "enabled": True,
+            "version": VERSION,
+            "prepared_at": (prev.get("prepared_at") or now) if unchanged else now,
+            "prepared_epoch": prepared_epoch,
+            "fingerprint": fingerprint,
+            "target_osp": str(osp_path),
+            "target_set": (base.get("name") or "").strip(),
+            "source_folder": src_folder,
+            "source_nif": src_nif_name,
+            "data_folder": UNIFIED_BODY_FOLDER,
+            "shape_name": shape_name,
+            "expected_verts": expected_verts,
+            "projects": projects,
+            "target_files": [rel for s in specs for rel in s["files"]],
+            "superseded_items": sorted(old_set_names),
+            "superseded_item_keys": sorted(set(old_item_keys)),
+            "superseded_osp_backups": (list(prev.get("superseded_osp_backups") or []) + archived_osps),
+        })
+        mf["body_unify"] = state
+        mf["updated"] = now
+        write_manifest(out_dir, mf)
+        if prepared:
+            msg = _L(
+                f"已自动生成统一裸体 BodySlide 项目（标准路径 + !UBE 路径，目标 {shape_name} / {len(specs)} 个项目，组 '{cfg.get('group', GROUP_MAIN)}'）。",
+                f"Generated unified body BodySlide projects (standard path + !UBE path; target {shape_name}, {len(specs)} projects, group '{cfg.get('group', GROUP_MAIN)}').",
+            )
+            log(_L("统一裸体工程: ", "Unified body: ") + msg)
+        else:
+            msg = _L("统一裸体 BodySlide 项目已是最新。", "Unified body BodySlide projects are already up to date.")
+            if newly_marked:
+                log(_L("统一裸体工程: 已取代旧的全局 FemaleBody 转换项目。",
+                       "Unified body: superseded the old global FemaleBody conversion project."))
+        return {
+            "ok": True,
+            "skipped": False,
+            "prepared": prepared,
+            "projects": projects,
+            "target_files": state["target_files"],
+            "superseded_items": sorted(old_set_names),
+            "message": msg,
+            "state": state,
+        }
+    except Exception as e:
+        log(_L(f"[warn] 统一裸体工程准备失败: {e}", f"[warn] failed to prepare unified body projects: {e}"))
+        return {"ok": False, "skipped": False, "prepared": False,
+                "message": _L(f"统一裸体项目准备失败: {e}", f"Failed to prepare unified body projects: {e}"),
+                "error": str(e),
+                "projects": [], "target_files": []}
+
+
 def scan_converted(cfg: dict, body: BodyRef, mods: list[str]) -> tuple[list[OutfitItem], dict]:
     items = scan_outfits(cfg, body, mods)
     out_dir = output_mod_dir(cfg)
@@ -915,7 +1469,7 @@ def scan_converted(cfg: dict, body: BodyRef, mods: list[str]) -> tuple[list[Outf
     for it in items:
         if it.key in done_keys:
             it.status = "converted"
-            it.note = "Necoco Tailor 已转换"
+            it.note = _L("Necoco Tailor 已转换", "Converted by Necoco Tailor")
     return items, mf
 
 
@@ -953,61 +1507,580 @@ def vfs_ready(cfg: dict) -> bool:
     return (data / cfg["body_osp"]).exists()
 
 
-def run_bodyslide_build(cfg: dict, mods: list[str], timeout: int = 1800) -> tuple[bool, str]:
+def run_bodyslide_build(cfg: dict, mods: list[str], timeout: int = 1800,
+                        body_only: bool = False) -> tuple[bool, str]:
     """Run BodySlide's command-line group build into the output mod."""
+    if body_only and not cfg.get("unify_body", True):
+        return False, _L("裸体统一已关闭（unify_body=false），无法只构建统一裸体。",
+                         "Body unification is disabled (unify_body=false); cannot build only the unified body.")
+    group = ((cfg.get("body_group") or "Necoco Unified Body") if body_only
+             else cfg.get("group", GROUP_MAIN))
+    prep_note = ""
+    if cfg.get("unify_body", True):
+        prep = ensure_unified_body_project(cfg, mods)
+        prep_note = prep.get("message") or ""
+    if cfg.get("unify_body", True) and not os.path.isabs(str(cfg.get("output_mod") or "")):
+        ready, why = _modlist_priority_ready(cfg)
+        if not ready:
+            return False, ((prep_note + "\n") if prep_note else "") + (
+                _L("构建已停止：", "Build stopped: ") + why + _L("。\n", ".\n") +
+                _L("请先关闭 MO2，在工具里点“启用输出并统一裸体”，再重启 MO2 并从 MO2 启动本工具后重试。\n"
+                   "如果输出尚未置顶或 CoS 仍启用，构建出来的裸体仍会被旧身体覆盖。",
+                   "Close MO2, click 'Enable output & unify body' in this tool, restart MO2 and launch this tool from MO2, then try again.\n"
+                   "If the output is not at the top or CoS is still enabled, the old body will override the newly built one."))
     if not vfs_ready(cfg):
-        return False, ("当前工具不是从 MO2 启动的：看不到 MO2 虚拟文件系统，无法安全自动调用 BodySlide。\n"
-                       "请在 MO2 里启动本工具（或把本工具加入 MO2 可执行程序），再点自动构建；"
-                       "也可以直接去 BodySlide 的 Batch Build 里构建组 "
-                       f"'{cfg.get('group', GROUP_MAIN)}'，然后回到本工具点“收集构建结果”。")
+        return False, ((prep_note + "\n") if prep_note else "") + (
+                       _L("当前工具不是从 MO2 启动的：看不到 MO2 虚拟文件系统，无法安全自动调用 BodySlide。\n"
+                          "请在 MO2 里启动本工具（或把本工具加入 MO2 可执行程序），再点自动构建；"
+                          f"也可以直接去 BodySlide 的 Batch Build 里构建组 '{group}'，然后回到本工具点“收集构建结果”。",
+                          "This tool was not launched from MO2, so it cannot see MO2's virtual file system and cannot safely run BodySlide.\n"
+                          "Launch this tool from MO2 (or add it to MO2's executables) and click Auto Build again; "
+                          f"alternatively run Batch Build for group '{group}' in BodySlide, then click 'Collect BodySlide results' here."))
     exe = find_bodyslide(cfg, mods)
     if exe is None:
-        return False, "找不到 BodySlide.exe（需在已启用的模组中安装 BodySlide and Outfit Studio）。"
+        return False, _L("找不到 BodySlide.exe（需在已启用的模组中安装 BodySlide and Outfit Studio）。",
+                         "BodySlide.exe not found (install and enable BodySlide and Outfit Studio).")
+    if cfg.get("unify_body", True):
+        missing = [spec["set_name"] for spec in UNIFIED_BODY_TARGETS
+                   if not (exe.parent / "SliderSets" / (safe_name(spec["set_name"]) + ".osp")).is_file()]
+        if missing:
+            return False, ((prep_note + "\n") if prep_note else "") + (
+                _L("BodySlide 当前看不到输出模组里的统一裸体项目: ", "BodySlide cannot see these unified body projects in the output mod: ")
+                + ", ".join(missing) + _L("。\n", ".\n") +
+                _L("这通常是因为输出模组尚未启用/置顶，或 MO2 还没有重新加载输出模组。\n"
+                   "请关闭 MO2，在工具里点“启用输出并统一裸体”，重启 MO2 并重新从 MO2 启动本工具后再构建。",
+                   "This usually means the output mod is not enabled/at the top, or MO2 has not reloaded it yet.\n"
+                   "Close MO2, click 'Enable output & unify body' in this tool, restart MO2 and launch this tool from MO2 again."))
+    group_xml = exe.parent / "SliderGroups" / (safe_name(group) + ".xml")
+    if not group_xml.is_file():
+        return False, ((prep_note + "\n") if prep_note else "") + (
+            _L(f"BodySlide 当前看不到 SliderGroup '{group}'。\n请确认输出模组已启用，并在重启 MO2 后重新从 MO2 启动本工具。",
+               f"BodySlide cannot see SliderGroup '{group}'.\nMake sure the output mod is enabled, restart MO2 and launch this tool from MO2 again."))
+    if cfg.get("unify_body", True):
+        try:
+            gr = ET.parse(group_xml).getroot()
+            ge = next((g for g in gr.findall("Group") if g.get("name", "") == group), None)
+            members = {m.get("name", "") for m in ge.findall("Member")} if ge is not None else set()
+            missing_sets = [spec["set_name"] for spec in UNIFIED_BODY_TARGETS if spec["set_name"] not in members]
+            if missing_sets:
+                return False, ((prep_note + "\n") if prep_note else "") + (
+                    _L(f"SliderGroup '{group}' 中没有统一裸体项目: ", f"SliderGroup '{group}' does not contain the unified body projects: ")
+                    + ", ".join(missing_sets) + _L("。\n请重启 MO2 让输出模组的 SliderGroup 生效后再构建。",
+                                                   ".\nRestart MO2 so the output mod's SliderGroup takes effect, then build again."))
+        except Exception as e:
+            return False, ((prep_note + "\n") if prep_note else "") + (
+                _L(f"无法读取 BodySlide 中的 SliderGroup '{group}': {e}",
+                   f"Could not read SliderGroup '{group}' in BodySlide: {e}"))
     target = output_mod_dir(cfg)
     target.mkdir(parents=True, exist_ok=True)
     # BodySlide 6.2's wx command-line parser needs the option and value in one
     # argument ("--groupbuild=Name"); separate arguments make it treat
     # "--groupbuild" as an outfit name.
-    args = [str(exe), "--groupbuild=" + cfg.get("group", GROUP_MAIN),
+    args = [str(exe), "--groupbuild=" + group,
             "--preset=-Zeroed Sliders-", "--targetdir=" + str(target),
             "--trimorphs", "--quiet"]
-    log("运行 BodySlide: " + " ".join(f'"{a}"' if " " in a else a for a in args[1:]))
+    log(_L("运行 BodySlide: ", "Running BodySlide: ") + " ".join(f'"{a}"' if " " in a else a for a in args[1:]))
+    build_started = time.time()
     try:
         cp = subprocess.run(args, cwd=str(exe.parent), capture_output=True, text=True,
                             timeout=timeout, errors="replace")
     except subprocess.TimeoutExpired:
-        return False, f"BodySlide 构建超时（{timeout}s）。"
+        return False, _L(f"BodySlide 构建超时（{timeout}s）。统一裸体项目排在组内最前面，可能已经先构建完成；"
+                         "可回工具点“收集 BodySlide 构建结果”完成裸体校验/写入（若仍缺失，请改用“仅统一裸体”/build --body-only）。",
+                         f"BodySlide build timed out ({timeout}s). The unified body projects are first in the group and may already be built; "
+                         "click 'Collect BodySlide results' here to finalize them (if still missing, use 'Unified body only' / build --body-only).")
     log(f"BodySlide exit={cp.returncode}")
     tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()[-1500:]
     if tail:
         log(tail)
     if cp.returncode != 0:
-        return False, f"BodySlide exit code {cp.returncode}。查看日志与 BodySlide Log_BS.txt。"
+        return False, _L(f"BodySlide exit code {cp.returncode}。查看日志与 BodySlide Log_BS.txt。若统一裸体已先构建，可回工具点“收集 BodySlide 构建结果”。",
+                         f"BodySlide exit code {cp.returncode}. Check the log and BodySlide Log_BS.txt. "
+                         "If the unified body was built first, click 'Collect BodySlide results'.")
+    if cfg.get("unify_body", True):
+        missing_new: list[str] = []
+        for spec in unified_body_targets():
+            for rel in spec["files"]:
+                p = _path_under(target, rel)
+                try:
+                    fresh = p.is_file() and p.stat().st_mtime >= build_started - 5.0
+                except OSError:
+                    fresh = False
+                if not fresh:
+                    missing_new.append(rel)
+        if missing_new:
+            return False, ((prep_note + "\n") if prep_note else "") + (
+                _L("BodySlide 返回成功，但本次没有生成统一裸体文件:\n  ", "BodySlide exited successfully, but did not generate unified body files this run:\n  ")
+                + "\n  ".join(missing_new) + "\n" +
+                _L("这通常表示 BodySlide 实际没有处理统一裸体项目；请检查 BodySlide 的 Log_BS.txt 与组内容，然后重新构建/收集。",
+                   "This usually means BodySlide did not process the unified body projects; check BodySlide Log_BS.txt and the group contents, then build/collect again."))
     built = list((target / "Meshes").rglob("*.tri")) if (target / "Meshes").is_dir() else []
     if not built:
         built = list(target.rglob("*.tri"))
-    return (len(built) > 0), f"BodySlide 完成，在输出模组中找到 {len(built)} 个 TRI 文件。"
+    msg = _L(f"BodySlide 完成（组 '{group}'），在输出模组中找到 {len(built)} 个 TRI 文件。",
+             f"BodySlide finished (group '{group}'); found {len(built)} TRI files in the output mod.")
+    if prep_note:
+        msg = prep_note + "\n" + msg
+    return (len(built) > 0), msg
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _inspect_nif_shapes(path: Path) -> list[dict]:
+    """Return [{name, verts, diffuse}] for a NIF (used to validate the unified body)."""
+    _load_nif_backend()
+    n = _NIF_CLASS(str(path))
+    out: list[dict] = []
+    try:
+        for s in n.shapes:
+            try:
+                tex = dict(s.textures) if s.textures is not None else {}
+            except Exception:
+                tex = {}
+            out.append({
+                "name": str(s.name or ""),
+                "verts": len(s.verts),
+                "diffuse": str(tex.get("Diffuse", "") or ""),
+            })
+    finally:
+        close = getattr(n, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+    return out
+
+
+def _validate_ube_body_nif(path: Path, shape_name: str = "BaseShape",
+                           expected_verts: Optional[int] = None) -> tuple[bool, str, list[dict]]:
+    try:
+        shapes = _inspect_nif_shapes(path)
+    except Exception as e:
+        return False, _L(f"NIF 读取失败: {e}", f"NIF read failed: {e}"), []
+    target = (shape_name or "BaseShape").lower()
+    matches = [s for s in shapes if s["name"].lower() == target]
+    if not matches:
+        names = ", ".join(s["name"] for s in shapes[:6]) or _L("(无形状)", "(no shapes)")
+        return False, _L(f"缺少 {shape_name} 形状（实际: {names}）", f"missing {shape_name} shape (actual: {names})"), shapes
+    sh = matches[0]
+    if sh["verts"] < 20000:
+        return False, _L(f"{shape_name} 顶点数过少: {sh['verts']}", f"{shape_name} has too few vertices: {sh['verts']}"), shapes
+    if expected_verts and int(expected_verts) > 0 and sh["verts"] != int(expected_verts):
+        return False, _L(f"{shape_name} 顶点数与目标身体不符: {sh['verts']} != {int(expected_verts)}",
+                         f"{shape_name} vertex count does not match target body: {sh['verts']} != {int(expected_verts)}"), shapes
+    diffuse = sh["diffuse"].replace("/", "\\").lower()
+    if "!ube" not in diffuse:
+        return False, _L(f"贴图不是 UBE: {sh['diffuse']!r}", f"texture is not UBE: {sh['diffuse']!r}"), shapes
+    return True, "ok", shapes
+
+
+def _validate_ube_body_tri(path: Path, require_necoco: bool = False,
+                           min_size: int = 5_000_000) -> tuple[bool, str]:
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return False, _L(f"TRI 读取失败: {e}", f"TRI read failed: {e}")
+    if size < min_size:
+        return False, _L(f"TRI 过小: {size} bytes", f"TRI too small: {size} bytes")
+    if require_necoco:
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            return False, _L(f"TRI 读取失败: {e}", f"TRI read failed: {e}")
+        if b"Necoco" not in data:
+            return False, _L("TRI 不含 Necoco 滑块数据", "TRI does not contain Necoco slider data")
+    return True, "ok"
+
+
+def _trusted_output_roots(cfg: dict, out_dir: Path) -> list[tuple[Path, str]]:
+    """BodySlide output locations only: output mod, configured output mods, overwrite."""
+    roots: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    def add(p: Optional[Path], label: str):
+        if p is None:
+            return
+        try:
+            key = os.path.normcase(os.path.abspath(str(p)))
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append((Path(p), label))
+
+    add(out_dir, _L("输出模组", "Output mod"))
+    mods_dir = Path(cfg["mods_dir"])
+    names = cfg.get("build_output_mods")
+    if names is None:
+        names = ["缓存文件-bodyslide"]
+    for name in names:
+        name = str(name or "").strip()
+        if name:
+            add(mods_dir / name, name)
+    add(Path(cfg["mo2_dir"]) / "overwrite", "overwrite")
+    return roots
+
+
+def _unified_body_roots(cfg: dict, mods: Optional[list[str]], out_dir: Path) -> list[tuple[Path, str]]:
+    return _trusted_output_roots(cfg, out_dir)
+
+
+def _validate_unified_body_set(files: list[Path], shape_name: str, require_necoco: bool,
+                               expected_verts: Optional[int] = None) -> tuple[bool, str]:
+    if len(files) != 3 or not all(p.is_file() for p in files):
+        return False, _L("缺少 _0.nif / _1.nif / .tri 中至少一个文件", "missing at least one of _0.nif / _1.nif / .tri")
+    for tag, p in (("_0.nif", files[0]), ("_1.nif", files[1])):
+        ok, reason, _shapes = _validate_ube_body_nif(p, shape_name, expected_verts=expected_verts)
+        if not ok:
+            return False, f"{tag}: {reason}"
+    ok, reason = _validate_ube_body_tri(
+        files[2], require_necoco=require_necoco,
+        min_size=12_000_000 if require_necoco else 5_000_000,
+    )
+    if not ok:
+        return False, f".tri: {reason}"
+    return True, "ok"
+
+
+def _native_unified_body_source(cfg: dict, expected_verts: Optional[int] = None) -> dict:
+    fb_mod = (cfg.get("body_fallback_mod") or "").strip()
+    if not fb_mod:
+        return {"ok": False, "error": _L("未配置 body_fallback_mod", "body_fallback_mod is not configured")}
+    d = Path(cfg["mods_dir"]) / fb_mod / "meshes" / "!UBE" / "Body"
+    names = ["femalebody_tangent_0.nif", "femalebody_tangent_1.nif", "femalebody_tangent.tri"]
+    files = [d / n for n in names]
+    if not all(p.is_file() for p in files):
+        return {"ok": False, "error": _L(f"原生 UBE 裸体不存在: {d}", f"native UBE body not found: {d}")}
+    ok, reason = _validate_unified_body_set(files, "BaseShape", require_necoco=False,
+                                            expected_verts=expected_verts)
+    if not ok:
+        return {"ok": False, "error": _L(f"原生 UBE 裸体验证失败: {reason}", f"native UBE body validation failed: {reason}")}
+    return {"ok": True, "label": _L(f"原生 UBE 回退（{fb_mod}）", f"native UBE fallback ({fb_mod})"),
+            "files": files, "kind": "native_fallback"}
+
+
+def _find_built_unified_body_candidate(cfg: dict, mods: Optional[list[str]], out_dir: Path,
+                                        target: dict, state: dict, log=log) -> dict:
+    """Find the newest complete, validated BodySlide output for one body target."""
+    shape_name = str(state.get("shape_name") or "BaseShape")
+    try:
+        expected_verts = int(state.get("expected_verts") or 0) or None
+    except Exception:
+        expected_verts = None
+    try:
+        prepared_epoch = float(state.get("prepared_epoch") or 0.0)
+    except Exception:
+        prepared_epoch = 0.0
+    # Files older than the generated projects cannot be from this build.
+    threshold = prepared_epoch - 10.0 if prepared_epoch else 0.0
+    found: list[dict] = []
+    rejected: list[str] = []
+    for root, label in _unified_body_roots(cfg, mods, out_dir):
+        paths = [_path_under(root, rel) for rel in target["files"]]
+        if not all(p.is_file() for p in paths):
+            continue
+        try:
+            mtime = max(p.stat().st_mtime for p in paths)
+        except OSError:
+            continue
+        if mtime < threshold:
+            continue
+        ok, reason = _validate_unified_body_set(paths, shape_name, require_necoco=True,
+                                                expected_verts=expected_verts)
+        if not ok:
+            rejected.append(f"{label}: {reason}")
+            continue
+        found.append({
+            "ok": True,
+            "root": root,
+            "label": label,
+            "files": paths,
+            "mtime": mtime,
+            "kind": "built",
+        })
+    if found:
+        return max(found, key=lambda c: c["mtime"])
+    if rejected:
+        log(_L("[warn] 已忽略不符合 UBE Necoco 校验的裸体候选: ", "[warn] ignored body candidates that failed UBE Necoco validation: ")
+            + "; ".join(rejected[:3]))
+    return {"ok": False, "error": _L("没有找到新构建的统一裸体文件", "no newly built unified body files were found")}
+
+
+def _body_shadow_warnings(cfg: dict, target_files: list[str]) -> list[str]:
+    """Warn about files that would still override the output mod in MO2."""
+    warnings: list[str] = []
+    ov = Path(cfg["mo2_dir"]) / "overwrite"
+    ov_hits = [rel for rel in target_files if _path_under(ov, rel).is_file()]
+    if ov_hits:
+        warnings.append(_L("[warn] overwrite 中存在同名裸体文件，会覆盖输出模组: ", "[warn] overwrite contains body files with the same paths that will override the output mod: ")
+                        + ", ".join(ov_hits))
+    ml = Path(cfg["mo2_dir"]) / "profiles" / cfg["profile"] / "modlist.txt"
+    if not ml.exists():
+        return warnings
+    try:
+        lines = ml.read_text(encoding="utf-8-sig").splitlines()
+        out_line = f"+{cfg['output_mod']}"
+        out_idx = next((i for i, ln in enumerate(lines) if ln.strip() == out_line), None)
+        if out_idx is None:
+            warnings.append(_L(f"[warn] modlist 中未启用 +{cfg['output_mod']}，统一裸体可能不会生效。",
+                               f"[warn] +{cfg['output_mod']} is not enabled in modlist; the unified body may not take effect."))
+            return warnings
+        mods_dir = Path(cfg["mods_dir"])
+        for ln in lines[:out_idx]:
+            s = ln.strip()
+            if not s.startswith("+"):
+                continue
+            name = s[1:]
+            root = mods_dir / name
+            hits = [rel for rel in target_files if _path_under(root, rel).is_file()]
+            if hits:
+                warnings.append(_L(f"[warn] 更高优先级模组 {name} 仍提供裸体文件: {', '.join(hits)}",
+                                   f"[warn] higher-priority mod {name} still provides body files: {', '.join(hits)}"))
+    except Exception:
+        pass
+    return warnings
+
+
+def collect_unified_body(cfg: dict, mods: Optional[list[str]] = None,
+                         manifest: Optional[dict] = None, log=log) -> tuple[int, list[str], dict]:
+    """Finalize the unified naked body into both output paths.
+
+    Prefers the freshly built BodySlide projects; if they have not been built,
+    falls back to the configured native UBE body (same geometry/UV, 202-slider
+    TRI).  Invalid candidates (e.g. 3BA/CBBE bodies) are rejected.
+    """
+    if not cfg.get("unify_body", True):
+        return 0, [], {"enabled": False, "status": "disabled"}
+    out_dir = output_mod_dir(cfg)
+    if mods is None:
+        try:
+            mods = active_mods(cfg)
+        except Exception:
+            mods = []
+    if manifest is None:
+        res = ensure_unified_body_project(cfg, mods)
+        if not res.get("ok"):
+            return 0, [res.get("message") or _L("统一裸体项目准备失败。", "Failed to prepare unified body projects.")], {"status": "error"}
+        manifest = load_manifest(out_dir)
+    mf = manifest
+    state = dict(mf.get("body_unify") or {})
+    if not state.get("target_files"):
+        messages = [_L("统一裸体状态缺失，无法收集。", "Unified body state is missing; cannot collect.")]
+        return 0, messages, state
+    if not state.get("prepared_epoch"):
+        res = ensure_unified_body_project(cfg, mods)
+        if not res.get("ok"):
+            return 0, [res.get("message") or _L("统一裸体项目准备失败。", "Failed to prepare unified body projects.")], state
+        mf = load_manifest(out_dir)
+        state = dict(mf.get("body_unify") or {})
+    targets = unified_body_targets()
+    shape_name = str(state.get("shape_name") or "BaseShape")
+    try:
+        expected_verts = int(state.get("expected_verts") or 0) or None
+    except Exception:
+        expected_verts = None
+
+    built_by_key: dict[str, dict] = {}
+    for target in targets:
+        cand = _find_built_unified_body_candidate(cfg, mods, out_dir, target, state, log=log)
+        built_by_key[target["key"]] = cand
+    best_built = max((c for c in built_by_key.values() if c.get("ok")),
+                     key=lambda c: c["mtime"], default=None)
+    native = {"ok": False}
+    selected: dict[str, dict] = {}
+    if best_built:
+        for target in targets:
+            own = built_by_key.get(target["key"]) or {}
+            if own.get("ok"):
+                selected[target["key"]] = {
+                    "kind": "built",
+                    "origin": ("body_slide_direct"
+                               if os.path.normcase(str(own.get("root", ""))) == os.path.normcase(str(out_dir))
+                               else "body_slide"),
+                    "files": own["files"],
+                    "label": own["label"],
+                }
+            else:
+                selected[target["key"]] = {
+                    "kind": "built",
+                    "origin": f"body_slide_from_{best_built.get('label', 'other_target')}",
+                    "files": best_built["files"],
+                    "label": best_built["label"],
+                }
+    else:
+        if cfg.get("body_fallback_to_native", True):
+            native = _native_unified_body_source(cfg, expected_verts=expected_verts)
+        if native.get("ok"):
+            for target in targets:
+                selected[target["key"]] = {
+                    "kind": "native_fallback",
+                    "origin": "native_fallback",
+                    "files": native["files"],
+                    "label": native["label"],
+                }
+
+    messages: list[str] = []
+    copied = 0
+    files_state: dict[str, dict] = {}
+    if not selected:
+        reason = native.get("error") or _L("没有可用的构建结果", "no usable build result")
+        messages.append(_L(f"[error] 统一裸体写入失败：{reason}。请先运行自动构建，或检查 body_fallback_mod。",
+                           f"[error] failed to write unified body: {reason}. Run Auto Build first, or check body_fallback_mod."))
+        state.update({
+            "status": "missing",
+            "finalized_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "message": messages[-1],
+        })
+        mf["body_unify"] = state
+        mf["updated"] = state["finalized_at"]
+        write_manifest(out_dir, mf)
+        return 0, messages, state
+
+    backup_root: Optional[Path] = None
+    any_built = any(v["kind"] == "built" for v in selected.values())
+    for target in targets:
+        sel = selected[target["key"]]
+        for rel, src in zip(target["files"], sel["files"]):
+            dst = _path_under(out_dir, rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            same_path = False
+            try:
+                same_path = dst.exists() and dst.resolve() == src.resolve()
+            except OSError:
+                same_path = False
+            same_content = False
+            if dst.exists() and not same_path:
+                try:
+                    same_content = (dst.stat().st_size == src.stat().st_size and
+                                    _sha256_file(dst) == _sha256_file(src))
+                except OSError:
+                    same_content = False
+            if not same_path and not same_content:
+                if dst.exists():
+                    if backup_root is None:
+                        _, bdir = default_paths()
+                        backup_root = bdir / ("body before unify " + time.strftime("%Y%m%d-%H%M%S"))
+                        n = 1
+                        while backup_root.exists():
+                            backup_root = bdir / ("body before unify " + time.strftime("%Y%m%d-%H%M%S") + f"-{n}")
+                            n += 1
+                        log(_L(f"统一裸体: 覆盖前备份输出模组旧文件 -> {backup_root}",
+                               f"Unified body: backing up old output files before overwrite -> {backup_root}"))
+                    bp = _path_under(backup_root, rel)
+                    bp.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst, bp)
+                shutil.copy2(src, dst)
+                copied += 1
+            origin = sel["origin"]
+            if sel["kind"] == "built" and same_path and origin != "body_slide_direct":
+                origin = "body_slide_direct"
+            if sel["kind"] == "built" and same_path:
+                origin = "body_slide_direct"
+            files_state[rel] = {
+                "origin": origin,
+                "built": sel["kind"] == "built",
+                "source": str(src),
+                "source_label": sel["label"],
+                "size": dst.stat().st_size,
+                "mtime": dst.stat().st_mtime,
+                "sha256": _sha256_file(dst),
+            }
+
+    # Verify the final files in the output mod.
+    final_ok = True
+    final_reasons: list[str] = []
+    for target in targets:
+        files = [_path_under(out_dir, rel) for rel in target["files"]]
+        require_necoco = selected[target["key"]]["kind"] == "built"
+        ok, reason = _validate_unified_body_set(files, shape_name, require_necoco=require_necoco,
+                                                expected_verts=expected_verts)
+        if not ok:
+            final_ok = False
+            final_reasons.append(f"{target['key']}: {reason}")
+    if not final_ok:
+        msg = _L("[error] 统一裸体写入后校验失败: ", "[error] unified body validation failed after writing: ") + "; ".join(final_reasons)
+        messages.append(msg)
+        state.update({
+            "status": "verification_failed",
+            "files": files_state,
+            "finalized_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "message": msg,
+        })
+    else:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        now_epoch = time.time()
+        state.update({
+            "status": "built" if any_built else "fallback_native",
+            "files": files_state,
+            "finalized_at": now,
+            "finalized_epoch": now_epoch,
+            "built_at": now if any_built else None,
+            "built_epoch": now_epoch if any_built else None,
+            "fallback_used": not any_built,
+            "source": "body_slide" if any_built else "native_fallback",
+            "fallback_mod": None if any_built else cfg.get("body_fallback_mod"),
+        })
+        if any_built:
+            messages.append(_L("统一裸体已就绪：BodySlide 构建的 UBE Necoco 裸体已写入标准路径和 !UBE 路径（"
+                               + str(len(state["target_files"])) + " 个文件）。",
+                               "Unified body is ready: the BodySlide-built UBE Necoco body was written to the standard path and the !UBE path ("
+                               + str(len(state["target_files"])) + " files)."))
+        else:
+            messages.append(_L("[回退] 未找到新构建的统一裸体，已使用原生 UBE 裸体（202 滑块 TRI，几何/UV 与 Necoco 相同）。"
+                               "请运行自动构建或重新 Batch Build 以生成完整 Necoco 滑块版。",
+                               "[fallback] No newly built unified body was found; using the native UBE body (202-slider TRI, same geometry/UV as Necoco). "
+                               "Run Auto Build or Batch Build again to generate the full Necoco slider version."))
+        if copied:
+            messages.append(_L(f"已写入 {copied} 个统一裸体文件到输出模组。",
+                               f"Wrote {copied} unified body files to the output mod."))
+        else:
+            messages.append(_L("统一裸体文件已是输出模组中的最新版本。",
+                               "The unified body files in the output mod are already up to date."))
+    warnings = _body_shadow_warnings(cfg, state.get("target_files") or [])
+    messages.extend(warnings)
+    mf["body_unify"] = state
+    mf["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    write_manifest(out_dir, mf)
+    return copied, messages, state
 
 
 def collect_built_outputs(cfg: dict, mods: Optional[list[str]] = None) -> tuple[int, list[str]]:
     """Copy outputs that BodySlide wrote to another mod (e.g. 缓存文件-bodyslide/overwrite)
     into the output mod, so the output mod (at top priority) wins."""
     out_dir = output_mod_dir(cfg)
-    mf = load_manifest(out_dir)
-    if not mf.get("items"):
-        return 0, ["没有转换清单，先转换。"]
-    mods_dir = Path(cfg["mods_dir"])
-    roots = [mods_dir / cfg["output_mod"], mods_dir / "缓存文件-bodyslide",
-             Path(cfg["mo2_dir"]) / "overwrite", mods_dir]
-    # BodySlide writes to the custom overwrite mod configured in MO2; include
-    # all active mods as a fallback (some setups send output to the source mod).
-    try:
-        roots += [mods_dir / m for m in (mods or active_mods(cfg))]
-    except Exception:
-        pass
-    copied = 0
+    if mods is None:
+        try:
+            mods = active_mods(cfg)
+        except Exception:
+            mods = []
     messages: list[str] = []
-    for it in mf["items"].values():
+    unify = bool(cfg.get("unify_body", True))
+    if unify:
+        prep = ensure_unified_body_project(cfg, mods)
+        if not prep.get("ok"):
+            messages.append(prep.get("message") or _L("统一裸体项目准备失败。", "Failed to prepare unified body projects."))
+        elif prep.get("prepared"):
+            messages.append(prep.get("message") or "")
+    mf = load_manifest(out_dir)
+    items = mf.get("items") or {}
+    if not items and not unify:
+        return 0, [_L("没有转换清单，先转换。", "No conversion manifest found; convert outfits first.")]
+    # Only legitimate BodySlide output locations are searched.  Never scan
+    # active clothing mods: they contain original CBBE/3BA source meshes at the
+    # same paths, which must not be copied into the output as "built" files.
+    roots = [p for p, _label in _trusted_output_roots(cfg, out_dir)]
+    copied = 0
+    for it in items.values():
+        if it.get("superseded_by_unified_body"):
+            continue
         rel = _norm_path(it["output_path"])
         if rel.lower().startswith("meshes\\"):
             rel_inner = rel[len("meshes\\"):]
@@ -1034,10 +2107,17 @@ def collect_built_outputs(cfg: dict, mods: Optional[list[str]] = None) -> tuple[
                 shutil.copy2(src, tp)
                 copied += 1
     if copied:
-        messages.append(f"已把 {copied} 个构建文件复制到输出模组（置顶生效）。")
-    else:
-        messages.append("没有找到比输出模组更新的构建文件。请确认已在 BodySlide 中 Batch Build 组 "
-                        f"'{cfg.get('group', GROUP_MAIN)}'。")
+        messages.append(_L(f"已把 {copied} 个构建文件复制到输出模组（置顶生效）。",
+                           f"Copied {copied} built files to the output mod (active at top priority)."))
+    elif items:
+        messages.append(_L("没有找到比输出模组更新的构建文件。请确认已在 BodySlide 中 Batch Build 组 "
+                           f"'{cfg.get('group', GROUP_MAIN)}'。",
+                           "No build files newer than the output mod were found. Make sure you ran Batch Build for group "
+                           f"'{cfg.get('group', GROUP_MAIN)}' in BodySlide."))
+    if unify:
+        body_n, body_msgs, _state = collect_unified_body(cfg, mods, mf)
+        copied += body_n
+        messages.extend(body_msgs)
     return copied, messages
 
 
@@ -1046,22 +2126,43 @@ def remove_output_mod(cfg: dict, keep_backup: bool = True) -> tuple[bool, str]:
     out_dir = output_mod_dir(cfg)
     ml = Path(cfg["mo2_dir"]) / "profiles" / cfg["profile"] / "modlist.txt"
     name = cfg["output_mod"]
+    safe_out = safe_name(name)
+    restored: list[str] = []
     if mo2_running():
-        return False, "MO2 正在运行；关闭 MO2 后再删除/禁用输出模组。"
+        return False, _L("MO2 正在运行；关闭 MO2 后再删除/禁用输出模组。",
+                         "MO2 is running; close MO2 before removing/disabling the output mod.")
     if ml.exists():
-        _, bdir = default_paths()
-        bdir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ml, bdir / f"modlist before removing {name} {time.strftime('%Y%m%d-%H%M%S')}.txt")
-        lines = [ln for ln in ml.read_text(encoding="utf-8-sig").splitlines() if ln not in (f"+{name}", f"-{name}")]
-        ml.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        text = ml.read_text(encoding="utf-8-sig")
+        lines = [ln for ln in text.splitlines() if ln.strip() not in (f"+{name}", f"-{name}")]
+        restored = _restore_priority_lines(cfg, lines)
+        new_text = "\n".join(lines) + "\n"
+        if new_text.rstrip("\n") != text.replace("\r\n", "\n").rstrip("\n"):
+            _, bdir = default_paths()
+            bdir.mkdir(parents=True, exist_ok=True)
+            bp = bdir / f"modlist before removing {safe_out} {time.strftime('%Y%m%d-%H%M%S')}.txt"
+            n = 1
+            while bp.exists():
+                bp = bdir / f"modlist before removing {safe_out} {time.strftime('%Y%m%d-%H%M%S')}-{n}.txt"
+                n += 1
+            shutil.copy2(ml, bp)
+            ml.write_text(new_text, encoding="utf-8-sig")
+        state = _load_priority_state()
+        if state.get("output_mod") == name:
+            state["disabled"] = []
+            state["restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            state["restored"] = restored
+            _save_priority_state(state)
     if out_dir.exists():
         if keep_backup:
             bdir = Path(cfg["mo2_dir"]).parent.parent / "backups" / "Necoco Tailor"
             # use tool backups folder instead of a drive-root guess
             _, bdir = default_paths()
             bdir.mkdir(parents=True, exist_ok=True)
-            dest = bdir / f"{name} before removal {time.strftime('%Y%m%d-%H%M%S')}"
+            dest = bdir / f"{safe_out} before removal {time.strftime('%Y%m%d-%H%M%S')}"
             shutil.move(str(out_dir), str(dest))
         else:
             shutil.rmtree(out_dir, ignore_errors=True)
-    return True, f"已移除输出模组 {name}（备份保留）。"
+    msg = _L(f"已移除输出模组 {name}（备份保留）。", f"Removed output mod {name} (backup kept).")
+    if restored:
+        msg += _L(" 已恢复先前禁用的身体包: ", " Re-enabled previously disabled body mods: ") + ", ".join(restored)
+    return True, msg

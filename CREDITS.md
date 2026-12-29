@@ -1,6 +1,7 @@
 # Credits and third-party parts
 
-**Necoco Tailor Full 0.1.0** — CBBE/CBBE 3BA → UBE Necoco one-step outfit converter.  
+**Necoco Tailor Full 0.2.0** — CBBE/CBBE 3BA → UBE Necoco one-step outfit converter,
+with automatic unified UBE Necoco naked body.  
 GNU General Public License v3 or later (`LICENSE`).
 
 ## UBE Tailor (adapted engine)

@@ -1,6 +1,6 @@
 # Building / running from source
 
-This archive contains the source code of Necoco Tailor Full 0.1.0 (plain Python),
+This archive contains the source code of Necoco Tailor Full 0.2.0 (plain Python),
 without the bundled Python runtime or PyNifly binaries.
 
 To run from this source tree:
@@ -11,6 +11,8 @@ To run from this source tree:
    and put its `io_scene_nifly` folder in a folder named `pynifly` next to these files
    (so `pynifly/io_scene_nifly/...` exists), exactly as in the full package.
 3. Run `python -s -E necoco_full_gui.py` (or `necoco_full_tailor.py` for CLI).
+   Use the GUI **Language / 语言** selector (or CLI `--lang en` / `--lang zh`)
+   to switch interface/output language; settings persist in `settings.json`.
 
 The full player package also bundles an unmodified Python 3.12 runtime and PyNifly;
 see CREDITS.md for all third-party components and their source links.
