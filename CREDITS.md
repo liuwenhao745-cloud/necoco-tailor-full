@@ -1,6 +1,6 @@
 # Credits and third-party parts
 
-**Necoco Tailor Full 0.2.0** — CBBE/CBBE 3BA → UBE Necoco one-step outfit converter,
+**Necoco Tailor Full 0.3.0** — CBBE/CBBE 3BA / UBE 2.0 → UBE Necoco outfit converter,
 with automatic unified UBE Necoco naked body.  
 GNU General Public License v3 or later (`LICENSE`).
 
@@ -26,6 +26,15 @@ The folder `ubecore\` is a copy of the female UBE Tailor source (version 0.11.2-
 The overwhelming majority of the conversion code (CBBE/3BA conform field, UBE part addition,
 bone weights, anti-clip, heels, SMP safety net, zaps, scanning) is Unchanged UBE Tailor work.
 All of it is licensed GPLv3; this tool is distributed under the same license.
+
+## UBE 2.0 → Necoco path (previous Necoco Tailor 0.1.0 code)
+
+The optional input source `UBE 2.0 → Necoco` uses the kNN slider-transfer implementation from
+this project's earlier standalone **Necoco Tailor 0.1.0** (same project/author, GPLv3). It keeps
+the original UBE outfit sliders and adds only the missing target-body sliders; it does not run
+the UBE Tailor geometry conform or the other engine steps. The OSD format and the kNN idea were
+inspired by UBE Tailor (Desertravel, GPLv3), as described in that tool's documentation. The
+code now lives in `nt_core.py` (scan/transfer) and `ube_bridge.py` (integration/filtering).
 
 ## Included third-party parts
 

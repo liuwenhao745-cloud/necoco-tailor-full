@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Necoco Tailor core: output manifest, BodySlide build/collect, and body unification.
 
-The CBBE/3BA -> Necoco conversion itself is driven by full_bridge/ubecore; this
-module owns the output-mod manifest, BodySlide group build/collection, MO2
-priority handling, and (since 0.2.0) automatic generation and collection of the
-unified UBE Necoco naked body.
+The CBBE/3BA -> Necoco conversion itself is driven by full_bridge/ubecore; the
+UBE 2.0 -> Necoco slider transfer (former Necoco Tailor 0.1.0) is implemented
+here (wrapped by ube_bridge). This module owns the output-mod manifest,
+BodySlide group build/collection, MO2 priority handling, and (since 0.2.0)
+automatic generation and collection of the unified UBE Necoco naked body.
 
-Version 0.2.0 - 2026-12-28
+Version 0.3.0 - 2026-12-29
 """
 from __future__ import annotations
 
@@ -33,7 +34,10 @@ import numpy as np
 from i18n import choose as _choose, normalize_lang
 
 
-VERSION = "0.2.0"
+# 0.3.0: adds the UBE 2.0 -> Necoco transfer path (former Necoco Tailor 0.1.0).
+# The unified-body fingerprint keeps the 0.2.0 format tag so upgrading the tool
+# does not invalidate an already prepared/built unified body.
+VERSION = "0.3.0"
 TOOL_DIR = Path(__file__).resolve().parent
 LOG = print
 LANGUAGE = "zh"
@@ -44,6 +48,7 @@ NEW_PREFIX = "Necoco Auto - "
 OSD_MAGIC = b"\x00DSO"
 UNIFIED_BODY_PREFIX = "Necoco Unified Body"
 UNIFIED_BODY_FOLDER = "Necoco Unified Body"
+UNIFIED_BODY_FINGERPRINT_VERSION = "0.2.0"
 UNIFIED_BODY_TARGETS = (
     {
         "key": "ube",
@@ -755,6 +760,23 @@ def _norm_path(s: str) -> str:
     return (s or "").replace("/", "\\").strip().strip("\\")
 
 
+def _safe_child_path(root: Path, rel: str, label: str = "path") -> Path:
+    """Resolve a relative OSP-provided path and keep it inside `root`."""
+    text = str(rel or "").strip().replace("\\", "/")
+    if not text:
+        raise ValueError(f"{label} is empty")
+    p = Path(text)
+    if p.drive or p.is_absolute() or any(part == ".." for part in p.parts):
+        raise ValueError(f"unsafe {label}: {rel!r}")
+    root_abs = root.resolve()
+    target = (root_abs / p).resolve()
+    try:
+        target.relative_to(root_abs)
+    except ValueError:
+        raise ValueError(f"{label} escapes the output folder: {rel!r}")
+    return target
+
+
 def _is_ube_like(set_el: ET.Element) -> bool:
     for sl in set_el.findall("Slider"):
         n = sl.get("name", "")
@@ -955,7 +977,9 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
         if sn in nif_shapes:
             work_shapes.append((sn, nif_shapes[sn].astype(np.float64)))
         else:
-            log(f"   [warn] shape {sn!r} missing in {src_nif.name}; skipped for added sliders")
+            log("   " + _L(
+                f"[warn] 源 NIF {src_nif.name} 中缺少形状 {sn!r}，跳过该形状的新增滑块",
+                f"[warn] shape {sn!r} missing in {src_nif.name}; skipped for added sliders"))
     if not work_shapes:
         raise ValueError("no outfit shapes could be read from the source NIF")
 
@@ -973,7 +997,9 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     for si, (sn, sv) in enumerate(work_shapes):
         ns = len(sv)
         if ns > 65535:
-            log(f"   [warn] shape {sn!r} has {ns} vertices (>65535); OSD cannot store its deltas - skipped")
+            log("   " + _L(
+                f"[warn] 形状 {sn!r} 有 {ns} 个顶点（超过 65535），OSD 无法保存其位移，已跳过",
+                f"[warn] shape {sn!r} has {ns} vertices (>65535); OSD cannot store its deltas - skipped"))
             continue
         exact = (sn == body.shape_name and ns == body.n)
         if exact:
@@ -1032,11 +1058,13 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
 
     # write output project files
     bs_dir = out_mod_dir / "CalienteTools/BodySlide"
-    shape_out = bs_dir / "ShapeData" / item.folder
+    shape_root = bs_dir / "ShapeData"
+    shape_out = _safe_child_path(shape_root, item.folder, "DataFolder")
     shape_out.mkdir(parents=True, exist_ok=True)
     (bs_dir / "SliderSets").mkdir(parents=True, exist_ok=True)
     # copy the source NIF (once, same filename); output mod overrides/merges with the original
-    nif_out = shape_out / item.source_file
+    nif_out = _safe_child_path(shape_out, item.source_file, "SourceFile")
+    nif_out.parent.mkdir(parents=True, exist_ok=True)
     if not nif_out.exists() or nif_out.read_bytes() != src_nif.read_bytes():
         shutil.copy2(src_nif, nif_out)
     osd_out = shape_out / osd_name
@@ -1054,6 +1082,8 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     rec = {
         "version": VERSION,
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "UBE -> Necoco",
+        "mode": "ube",
         "key": item.key,
         "mod": item.mod,
         "source_osp": item.osp_path,
@@ -1062,6 +1092,9 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
         "new_osp": str(existing_osp.relative_to(out_mod_dir)),
         "new_osd": str(osd_out.relative_to(out_mod_dir)),
         "new_nif": str(nif_out.relative_to(out_mod_dir)),
+        # standard aliases shared with CBBE/3BA records
+        "set_name": new_set,
+        "osp": str(existing_osp.relative_to(out_mod_dir)),
         "data_folder": item.folder,
         "source_nif": str(src_nif),
         "output_path": item.output_path,
@@ -1077,8 +1110,11 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     mf["items"][item.key] = rec
     mf["updated"] = rec["time"]
     write_manifest(out_mod_dir, mf)
-    log(f"   -> {new_set}: +{len(added_names)} sliders, {len(osd_entries)} OSD entries, "
-        f"{len(work_shapes)} shapes, {rec['seconds']} s")
+    log(_L(
+        f"   -> {new_set}: +{len(added_names)} 个滑块，{len(osd_entries)} 条 OSD 记录，"
+        f"{len(work_shapes)} 个形状，{rec['seconds']} s",
+        f"   -> {new_set}: +{len(added_names)} sliders, {len(osd_entries)} OSD entries, "
+        f"{len(work_shapes)} shapes, {rec['seconds']} s"))
     return rec
 
 
@@ -1207,7 +1243,7 @@ def _matches_unified_body_target(output_path: str, output_file: str, specs: Opti
 
 def _unified_body_source_fingerprint(osp_path: Path, shape_dir: Path) -> str:
     h = hashlib.sha1()
-    for tag in (VERSION, UNIFIED_BODY_FOLDER, "v1"):
+    for tag in (UNIFIED_BODY_FINGERPRINT_VERSION, UNIFIED_BODY_FOLDER, "v1"):
         h.update(tag.encode("utf-8"))
     files = [osp_path] + sorted([p for p in shape_dir.rglob("*") if p.is_file()], key=lambda p: str(p).lower())
     for p in files:
@@ -1284,7 +1320,7 @@ def ensure_unified_body_project(cfg: dict, mods: Optional[list[str]] = None, log
                 continue
             if _matches_unified_body_target(it.get("output_path") or "", it.get("output_file") or "", specs):
                 old_item_keys.append(key)
-                sn = (it.get("set_name") or "").strip()
+                sn = (it.get("set_name") or it.get("new_set") or "").strip()
                 if sn and sn not in new_set_names:
                     old_set_names.add(sn)
         for p in sorted(ss_dir.glob("*.osp")):

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Necoco Tailor Full - CLI: CBBE/3BA clothing -> complete Necoco BodySlide projects.
+"""Necoco Tailor Full - CLI: CBBE/3BA or UBE 2.0 clothing -> complete Necoco projects.
 
 This wraps an adapted copy of Desertravel's UBE Tailor conversion engine (GPLv3)
-so the user does not have to run UBE Tailor, create a plugin or repoint ESPs.
+for CBBE/3BA input, and keeps the former Necoco Tailor 0.1.0 kNN transfer for
+outfits that are already UBE 2.0.  No plugin/ESP redirect is needed in either path.
 Use `--lang en` anywhere on the command line (or set "language": "en" in
 settings.json) for English output.
 """
@@ -18,6 +19,7 @@ from pathlib import Path
 import i18n
 import nt_core as nt
 import full_bridge as fb
+import ube_bridge as ub
 
 _CLI_LANG_OVERRIDE = None
 
@@ -122,6 +124,27 @@ def show_items(items, manifest, limit=80):
                 f"... {len(items) - limit} more item(s); use --filter to narrow the list"))
 
 
+def ube_state_label(it, manifest) -> str:
+    rec = (manifest.get("items") or {}).get(it.key)
+    if isinstance(rec, dict) and not rec.get("superseded_by_unified_body"):
+        return "converted"
+    return it.status
+
+
+def show_ube_items(items, manifest, limit=80):
+    if T("zh", "en") == "zh":
+        print(f"{'状态':<12} {'原滑块':>6} {'缺':>4} {'来源模组':<38} {'UBE 服装 SliderSet'}")
+    else:
+        print(f"{'State':<12} {'Sliders':>7} {'Miss':>4} {'Source mod':<38} {'UBE outfit SliderSet'}")
+    print("-" * 125)
+    for it in items[:limit]:
+        print(f"{ube_state_label(it, manifest):<12} {it.n_sliders:>7} {it.missing:>4} "
+              f"{it.mod[:38]:<38} {it.set_name[:70]}")
+    if len(items) > limit:
+        print(T(f"... 还有 {len(items) - limit} 项；用 --filter 缩小范围",
+                f"... {len(items) - limit} more item(s); use --filter to narrow the list"))
+
+
 def collect_exit_code(cfg, msgs):
     if any("[error]" in (m or "") for m in msgs):
         return 1
@@ -152,8 +175,8 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(
         prog="necoco_full_tailor",
-        description=T("Necoco Tailor Full - CBBE/3BA → Necoco 一步转换（支持 --lang zh|en）",
-                      "Necoco Tailor Full - CBBE/3BA → Necoco one-step converter (supports --lang zh|en)"),
+        description=T("Necoco Tailor Full - CBBE/3BA 或 UBE 2.0 服装 → 完整 Necoco（支持 --lang zh|en）",
+                      "Necoco Tailor Full - CBBE/3BA or UBE 2.0 outfits → complete Necoco (supports --lang zh|en)"),
     )
     ap.add_argument("--settings", help=T("自定义 settings.json 路径", "custom settings.json path"))
     ap.add_argument("--mo2", help=T("MO2 根目录", "MO2 root folder"))
@@ -165,6 +188,11 @@ def main(argv=None):
 
     ps = sub.add_parser("scan", help=T("扫描可转换服装", "scan convertible outfits"))
     ps.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
+    ps.add_argument("--source", choices=("cbbe", "ube"), default="cbbe",
+                    help=T("扫描来源：cbbe（CBBE/3BA → Necoco）或 ube（UBE 2.0 → Necoco 滑块传递）",
+                           "input source: cbbe (CBBE/3BA → Necoco) or ube (UBE 2.0 → Necoco slider transfer)"))
+    ps.add_argument("--status", help=T("按状态筛选（如 pending / converted；UBE：ube-only / partial / ready / converted）",
+                                       "filter by state (e.g. pending / converted; UBE: ube-only / partial / ready / converted)"))
     ps.add_argument("--all-cbbe", action="store_true", help=T("也包括没有 CBBE/3BA BodySlide 项目、需先生成 CBBE 项目的服装",
                                                                "also include outfits without a CBBE/3BA BodySlide project (needs CBBE project generation)"))
     ps.add_argument("--kind", help="clothing / jewelry / device / body")
@@ -174,6 +202,11 @@ def main(argv=None):
     pc.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
     pc.add_argument("--all", action="store_true", help=T("转换全部", "convert all"))
     pc.add_argument("--limit", type=int, help=T("最多转换数量", "maximum number of items"))
+    pc.add_argument("--source", choices=("cbbe", "ube"), default="cbbe",
+                    help=T("转换来源：cbbe（CBBE/3BA → Necoco）或 ube（UBE 2.0 → Necoco 滑块传递）",
+                           "input source: cbbe (CBBE/3BA → Necoco) or ube (UBE 2.0 → Necoco slider transfer)"))
+    pc.add_argument("--redo", action="store_true", help=T("（UBE 来源）也重新转换已转换的项",
+                                                          "(UBE source) re-convert items already converted by this tool"))
     pc.add_argument("--all-cbbe", action="store_true", help=T("也转换需要 stage1（先生成 CBBE 项目）的服装",
                                                                "also convert outfits requiring stage1 (CBBE project generation)"))
     pc.add_argument("--kind", help="clothing / jewelry / device / body")
@@ -265,6 +298,79 @@ def main(argv=None):
                         print(m)
                 return collect_exit_code(cfg, msgs)
             return 1
+        source = getattr(args, "source", "cbbe")
+        if source == "ube" and args.cmd == "scan":
+            items, manifest = ub.scan(cfg)
+            if getattr(args, "status", None):
+                items = [i for i in items if ube_state_label(i, manifest) == args.status]
+            if args.filter:
+                q = args.filter.lower()
+                items = [i for i in items if q in i.set_name.lower() or q in i.mod.lower()
+                         or q in (i.output_file or "").lower()]
+            from collections import Counter
+            print(T("状态: ", "states: "), dict(Counter(ube_state_label(i, manifest) for i in items)))
+            print(T("总数: ", "total: "), len(items))
+            show_ube_items(items, manifest, args.show)
+            return 0
+        if source == "ube" and args.cmd == "convert":
+            mods = nt.active_mods(cfg)
+            items, manifest = ub.scan(cfg)
+            pending = ub.pending_for_conversion(items, manifest, redo=bool(getattr(args, "redo", False)))
+            if args.filter:
+                q = args.filter.lower()
+                pending = [i for i in pending if q in i.set_name.lower() or q in i.mod.lower()
+                           or q in (i.output_file or "").lower()]
+            if args.limit:
+                pending = pending[:args.limit]
+            if not pending:
+                print(T("没有待转换的 UBE 服装项。", "No pending UBE outfits to convert."))
+                return 0
+            print(T(f"待转换: {len(pending)} 个 UBE SliderSet（kNN 滑块传递，约 1–3 秒/项；只补全缺失的 Necoco 滑块，不重做几何/权重）",
+                    f"To convert: {len(pending)} UBE SliderSet(s) (kNN slider transfer, about 1–3 s each; adds missing Necoco sliders only, no geometry/weight rebuild)"))
+            t0 = time.time()
+
+            def ube_progress(i, total, it, setname, err):
+                print(f"[{i}/{total}] {it.set_name}")
+                if err:
+                    print("   !! " + err)
+
+            made, failed = ub.convert_items(cfg, pending, progress=ube_progress,
+                                            redo=bool(getattr(args, "redo", False)))
+            print(T(f"完成: {made} 成功, {len(failed)} 失败, 用时 {round(time.time()-t0,1)}s",
+                    f"Done: {made} succeeded, {len(failed)} failed, {round(time.time()-t0,1)}s"))
+            for x in failed[:20]:
+                print("  FAILED:", x)
+            if cfg.get("unify_body", True):
+                res = nt.ensure_unified_body_project(cfg, mods)
+                print(res.get("message") or "")
+            if args.out_dir:
+                print(T("测试输出目录: ", "Test output folder: ") + str(nt.output_mod_dir(cfg)))
+            elif not args.no_enable:
+                ok, msg = nt.try_enable_output_mod(cfg)
+                print(msg)
+            try:
+                mods = nt.active_mods(cfg)
+            except Exception:
+                pass
+            print(T("\n下一步：", "\nNext steps:"))
+            print(T("  1) 重启 MO2，让输出模组出现在虚拟文件系统里",
+                    "  1) Restart MO2 so the output mod appears in the virtual file system"))
+            print(T(f"  2) BodySlide 选组 '{cfg.get('group')}' -> 勾 Build Morphs -> Batch Build（组内已含统一裸体项目和转换后的 UBE 服装）",
+                    f"  2) In BodySlide select group '{cfg.get('group')}' -> tick Build Morphs -> Batch Build (converted UBE outfits and the unified body projects are in the group)"))
+            print(T("  3) 回工具运行 collect（或 GUI 收集构建结果）；会自动写入标准路径 + !UBE 路径",
+                    "  3) Run collect here (or click Collect in the GUI); it writes the standard path + !UBE path automatically"))
+            build_ok = True
+            if args.build:
+                ok, msg = nt.run_bodyslide_build(cfg, mods)
+                print(msg)
+                build_ok = ok
+                if ok:
+                    n, msgs = nt.collect_built_outputs(cfg, mods)
+                    for m in msgs:
+                        if m:
+                            print(m)
+                    build_ok = collect_exit_code(cfg, msgs) == 0
+            return 0 if not failed and build_ok else 1
         fb.configure(cfg)
         mods = nt.active_mods(cfg)
         if args.cmd == "scan":
@@ -276,6 +382,8 @@ def main(argv=None):
             if args.filter:
                 q = args.filter.lower()
                 items = [i for i in items if q in i["base"].lower() or q in (i.get("plugin") or "").lower()]
+            if args.status:
+                items = [i for i in items if state_label(i, manifest) == args.status or i.get("state") == args.status]
             from collections import Counter
             print("states:", dict(Counter(state_label(i, manifest) for i in items)))
             print("total:", len(items))

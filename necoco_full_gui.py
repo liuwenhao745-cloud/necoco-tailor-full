@@ -72,6 +72,7 @@ try:
     import nt_core as nt
     _boot_log("nt_core imported")
     import full_bridge as fb
+    import ube_bridge as ub
     _boot_log("imports ok")
     import i18n
 except BaseException:
@@ -98,6 +99,17 @@ BODY_STATE_LABELS = {
     "fallback_native": ("回退原生UBE", "Native UBE fallback"),
     "prepared": ("待构建", "Prepared (not built)"),
 }
+UBE_STATUS_LABELS = {
+    "ube-only": ("普通 UBE（待转换）", "Plain UBE (pending)"),
+    "partial": ("部分 Necoco（待补全）", "Partial Necoco (pending)"),
+    "ready": ("已有完整 Necoco 滑块", "Already has full Necoco sliders"),
+    "converted": ("已转换", "Converted"),
+}
+UBE_KIND_LABELS = {
+    "ube-only": ("普通 UBE", "Plain UBE"),
+    "partial": ("部分 Necoco", "Partial Necoco"),
+    "ready": ("已完整", "Complete"),
+}
 
 
 class App:
@@ -105,7 +117,7 @@ class App:
         self.root = tk.Tk()
         _boot_log("Tk root created")
         self.root.report_callback_exception = self._on_tk_error
-        self.root.geometry("1300x840")
+        self.root.geometry("1380x860")
         self.root.minsize(1000, 660)
         try:
             self._icon = tk.PhotoImage(file=str(nt.TOOL_DIR / "tailor_icon_custom_32.png"))
@@ -115,9 +127,12 @@ class App:
         self.cfg = nt.ensure_config(nt.load_config())
         self.lang = i18n.normalize_lang(self.cfg.get("language", "zh"))
         nt.set_language(self.lang)
+        self.source = "cbbe"           # "cbbe" or "ube"
         self.items = []
         self.filtered = []
         self.manifest = {}
+        self.scan_cache = {}
+        self.scan_info = {}
         self.q = queue.Queue()
         self.busy = False
         self.task_cfg = None
@@ -129,8 +144,8 @@ class App:
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._log(self._t(f"Necoco Tailor Full {nt.VERSION} 已启动。", f"Necoco Tailor Full {nt.VERSION} started."))
-        self._log(self._t("CBBE/3BA 服装 → 完整 Necoco 一步转换（内置适配的 UBE Tailor 转换引擎，无需插件/ESP重定向）。",
-                          "CBBE/3BA outfits → complete Necoco in one step (adapted UBE Tailor engine; no plugin/ESP redirects)."))
+        self._log(self._t("CBBE/3BA 服装走完整几何转换；UBE 2.0 服装走滑块传递（补全缺失的 Necoco 滑块）。两条路径都无需插件/ESP重定向。",
+                          "CBBE/3BA outfits use the full geometry converter; UBE 2.0 outfits use slider transfer (adds the missing Necoco sliders). Neither path needs a plugin/ESP redirect."))
         self._log(self._t("自动裸体统一已启用：转换/构建/收集会自动生成并校验标准路径 + !UBE 路径的 UBE Necoco 裸体。",
                           "Automatic body unification is enabled: convert/build/collect generates and validates the UBE Necoco body at the standard path and !UBE path."))
         self._log(self._t(f"MO2: {self.cfg['mo2_dir']} | profile: {self.cfg['profile']} | 输出组: {self.cfg['group']}",
@@ -140,6 +155,63 @@ class App:
 
     def _t(self, zh, en):
         return i18n.choose(self.lang, zh, en)
+
+    # ------------------------------------------------------------------ source helpers
+    def _source_labels(self):
+        return [
+            self._t("CBBE / 3BA → Necoco（完整几何转换）", "CBBE / 3BA → Necoco (full geometry conversion)"),
+            self._t("UBE 2.0 → Necoco（仅传递滑块）", "UBE 2.0 → Necoco (slider transfer only)"),
+        ]
+
+    def _source_label(self, code=None):
+        return self._source_labels()[0 if (code or self.source) == "cbbe" else 1]
+
+    def _source_from_label(self, label):
+        labels = self._source_labels()
+        try:
+            return "cbbe" if labels.index(label) == 0 else "ube"
+        except ValueError:
+            return self.source
+
+    def _scan_button_text(self):
+        if self.source == "ube":
+            return self._t("① 扫描 UBE 2.0 服装", "① Scan UBE 2.0 outfits")
+        return self._t("① 扫描 CBBE/3BA 服装", "① Scan CBBE/3BA outfits")
+
+    def _column_specs(self):
+        if self.source == "ube":
+            return [
+                ("base", self._t("UBE 服装 SliderSet", "UBE outfit SliderSet"), 390, "w"),
+                ("plugin", self._t("来源模组", "Source mod"), 300, "w"),
+                ("kind", self._t("原滑块", "Sliders"), 75, "center"),
+                ("slots", self._t("缺 Necoco", "Necoco missing"), 100, "center"),
+                ("cbbe", self._t("类别", "Kind"), 140, "center"),
+                ("status", self._t("转换状态", "Conversion state"), 160, "center"),
+            ]
+        return [
+            ("base", self._t("服装 / 部件 Base", "Outfit / part Base"), 430, "w"),
+            ("plugin", self._t("来源插件", "Source plugin"), 260, "w"),
+            ("kind", self._t("类型", "Type"), 80, "center"),
+            ("slots", self._t("槽位", "Slots"), 120, "center"),
+            ("cbbe", self._t("CBBE/3BA 项目", "CBBE/3BA project"), 180, "center"),
+            ("status", self._t("状态", "Status"), 150, "center"),
+        ]
+
+    def _configure_tree(self):
+        for c, title, w, anchor in self._column_specs():
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=w, anchor=anchor, stretch=(c in ("base", "plugin")))
+
+    def _is_converted(self, it):
+        if self.source == "ube":
+            rec = self.manifest.get(it.key)
+            return isinstance(rec, dict) and not rec.get("superseded_by_unified_body")
+        return it["base"].lower() in self.manifest or bool(it.get("_ours"))
+
+    def _is_pending(self, it):
+        if self.source == "ube":
+            return it.status != "ready" and not self._is_converted(it)
+        return it["base"].lower() not in self.manifest
 
     def _on_tk_error(self, exc, val, tb):
         text = "".join(traceback.format_exception(exc, val, tb))
@@ -152,8 +224,8 @@ class App:
 
     def _build_ui(self):
         self.root.title(self._t(
-            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA → Necoco 一步转换",
-            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA → Necoco one-step converter",
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UBE 2.0 → Necoco",
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UBE 2.0 → Necoco",
         ))
         top = ttk.Frame(self.root, padding=(10, 8, 10, 4)); top.pack(fill="x")
         ttk.Label(top, text=self._t("MO2 目录:", "MO2 folder:")).grid(row=0, column=0, sticky="w")
@@ -175,6 +247,16 @@ class App:
         ttk.Entry(top, textvariable=self.out_var, width=38).grid(row=1, column=1, sticky="w", padx=4, pady=(6, 0))
         self.info_var = tk.StringVar(value=self._t("尚未扫描。", "Not scanned yet."))
         ttk.Label(top, textvariable=self.info_var, foreground="#444").grid(row=1, column=2, columnspan=5, sticky="w", pady=(6, 0))
+        ttk.Label(top, text=self._t("转换来源:", "Input source:")).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.source_var = tk.StringVar(value=self._source_label())
+        self.source_box = ttk.Combobox(top, textvariable=self.source_var, values=self._source_labels(),
+                                      width=38, state="readonly")
+        self.source_box.grid(row=2, column=1, sticky="w", padx=4, pady=(6, 0))
+        self.source_box.bind("<<ComboboxSelected>>", self._on_source_change)
+        ttk.Label(top, text=self._t(
+            "CBBE/3BA：完整几何转换 · UBE 2.0：仅补全缺失滑块",
+            "CBBE/3BA: full geometry conversion · UBE 2.0: slider transfer only"),
+            foreground="#777").grid(row=2, column=2, columnspan=5, sticky="w", padx=6, pady=(6, 0))
         top.columnconfigure(1, weight=1)
 
         bar = ttk.Frame(self.root, padding=(10, 4, 10, 2)); bar.pack(fill="x")
@@ -184,25 +266,27 @@ class App:
         ent.bind("<Return>", lambda e: self._apply_filter())
         ttk.Button(bar, text=self._t("应用", "Apply"), command=self._apply_filter).pack(side="left", padx=2)
         self.only_cbbe = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text=self._t("只看已有 CBBE/3BA BodySlide 项目", "Only show outfits with an existing CBBE/3BA BodySlide project"),
-                        variable=self.only_cbbe, command=self._apply_filter).pack(side="left", padx=(10, 2))
-        ttk.Button(bar, text=self._t("全选", "Select all"), command=self._select_all).pack(side="left", padx=(10, 2))
+        self.only_ube_pending = tk.BooleanVar(value=True)
+        self.only_cbbe_chk = ttk.Checkbutton(
+            bar, text=self._t("只看已有 CBBE/3BA BodySlide 项目", "Only show outfits with an existing CBBE/3BA BodySlide project"),
+            variable=self.only_cbbe, command=self._apply_filter)
+        self.only_ube_pending_chk = ttk.Checkbutton(
+            bar, text=self._t("只看待转换（隐藏已完整 / 已转换）", "Only show pending (hide complete / converted)"),
+            variable=self.only_ube_pending, command=self._apply_filter)
+        self.btn_select_all = ttk.Button(bar, text=self._t("全选", "Select all"), command=self._select_all)
+        self.btn_select_all.pack(side="left", padx=(10, 2))
         ttk.Button(bar, text=self._t("只选待处理", "Select pending only"), command=self._select_pending).pack(side="left", padx=2)
         ttk.Button(bar, text=self._t("清除", "Clear"), command=lambda: self.tree.selection_remove(self.tree.selection())).pack(side="left", padx=2)
+        if self.source == "ube":
+            self.only_ube_pending_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
+        else:
+            self.only_cbbe_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
         self.count_var = tk.StringVar(value=""); ttk.Label(bar, textvariable=self.count_var, foreground="#555").pack(side="right")
 
         mid = ttk.Frame(self.root, padding=(10, 4, 10, 4)); mid.pack(fill="both", expand=True)
         cols = ("base", "plugin", "kind", "slots", "cbbe", "status")
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
-        for c, title, w, anchor in [
-            ("base", self._t("服装 / 部件 Base", "Outfit / part Base"), 430, "w"),
-            ("plugin", self._t("来源插件", "Source plugin"), 260, "w"),
-            ("kind", self._t("类型", "Type"), 80, "center"),
-            ("slots", self._t("槽位", "Slots"), 120, "center"),
-            ("cbbe", self._t("CBBE/3BA 项目", "CBBE/3BA project"), 180, "center"),
-            ("status", self._t("状态", "Status"), 150, "center"),
-        ]:
-            self.tree.heading(c, text=title); self.tree.column(c, width=w, anchor=anchor, stretch=(c in ("base", "plugin")))
+        self._configure_tree()
         vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
@@ -211,7 +295,7 @@ class App:
         self.tree.bind("<Double-1>", lambda e: self._on_double())
 
         act = ttk.Frame(self.root, padding=(10, 4, 10, 4)); act.pack(fill="x")
-        self.btn_scan = ttk.Button(act, text=self._t("① 扫描 CBBE/3BA 服装", "① Scan CBBE/3BA outfits"), command=self._scan)
+        self.btn_scan = ttk.Button(act, text=self._scan_button_text(), command=self._scan)
         self.btn_scan.pack(side="left", padx=3)
         self.btn_all = ttk.Button(act, text=self._t("⚡ 一键转换筛选下全部待处理", "⚡ Convert all pending in current filter"), command=lambda: self._convert(False))
         self.btn_all.pack(side="left", padx=3)
@@ -242,6 +326,7 @@ class App:
             return
         old_filter = self.filter_var.get()
         old_only_cbbe = bool(self.only_cbbe.get())
+        old_only_ube_pending = bool(self.only_ube_pending.get())
         old_only_body = bool(self.only_body.get())
         old_info = self.info_var.get()
         old_count = self.count_var.get()
@@ -256,6 +341,7 @@ class App:
         self._build_ui()
         self.filter_var.set(old_filter)
         self.only_cbbe.set(old_only_cbbe)
+        self.only_ube_pending.set(old_only_ube_pending)
         self.only_body.set(old_only_body)
         self.info_var.set(old_info)
         if had_items:
@@ -269,6 +355,38 @@ class App:
         self._log_history = old_history
         self._set_busy(False)
         self._log(self._t("界面语言已切换为中文。", "Interface language switched to English."))
+
+    def _on_source_change(self, _event=None):
+        if self.busy:
+            self.source_var.set(self._source_label())
+            return
+        new = self._source_from_label(self.source_var.get())
+        if new == self.source:
+            return
+        self.source = new
+        self._configure_tree()
+        self.btn_scan.configure(text=self._scan_button_text())
+        if new == "ube":
+            self.only_cbbe_chk.pack_forget()
+            self.only_ube_pending_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
+        else:
+            self.only_ube_pending_chk.pack_forget()
+            self.only_cbbe_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
+        cached = self.scan_cache.get(new)
+        if cached is not None:
+            self.items = cached
+            try:
+                self.manifest = nt.load_manifest(nt.output_mod_dir(self._ui_cfg())).get("items") or {}
+            except Exception:
+                self.manifest = {}
+            self.info_var.set(self.scan_info.get(new, self._t("尚未扫描。", "Not scanned yet.")))
+            self._apply_filter()
+        else:
+            self.items = []
+            self.filtered = []
+            self.tree.delete(*self.tree.get_children())
+            self.info_var.set(self._t("尚未扫描。", "Not scanned yet."))
+            self._scan()
 
     def _log(self, msg):
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -313,6 +431,10 @@ class App:
             self.lang_box.configure(state=("disabled" if busy else "readonly"))
         except Exception:
             pass
+        try:
+            self.source_box.configure(state=("disabled" if busy else "readonly"))
+        except Exception:
+            pass
 
     def _start(self, fn, kind):
         if self.busy: return
@@ -332,11 +454,34 @@ class App:
         if err:
             self._log(self._t("错误: ", "Error: ") + err); messagebox.showerror("Necoco Tailor Full", err); return
         if kind == "scan":
-            self.items = p["items"]; self.manifest = p["manifest"]; self._apply_filter()
+            src = p.get("source", self.source)
+            self.items = p["items"]; self.manifest = p["manifest"]
+            self.scan_cache[src] = self.items
+            self.scan_info[src] = p["info"]
+            self._apply_filter()
             self.info_var.set(p["info"]); self._log(self._t(f"扫描完成：显示 {len(self.filtered)} 项。", f"Scan complete: {len(self.filtered)} items shown."))
             if p.get("note"): self._log(p["note"])
         elif kind == "convert":
             ok, failed = p["ok"], p["failed"]
+            if p.get("manifest") is not None:
+                self.manifest = p["manifest"]
+                self._apply_filter()
+                if self.source == "ube":
+                    try:
+                        bu = nt.load_manifest(nt.output_mod_dir(self._ui_cfg())).get("body_unify") or {}
+                        st = bu.get("status", "")
+                        body_state = self._t(*BODY_STATE_LABELS[st]) if st in BODY_STATE_LABELS else (st or self._t("未准备", "Not prepared"))
+                        n_conv = sum(1 for it in self.items if self._is_converted(it))
+                        n_ready = sum(1 for it in self.items if it.status == "ready")
+                        n_partial = sum(1 for it in self.items if getattr(it, "orig_status", it.status) == "partial"
+                                        and not self._is_converted(it))
+                        n_pending = len(self.items) - n_conv - n_ready
+                        self.scan_info["ube"] = self._t(
+                            f"待转换 {n_pending}（其中部分 Necoco {n_partial}） | 已完整 {n_ready} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(self._ui_cfg())).name}",
+                            f"Pending {n_pending} (partial Necoco {n_partial}) | Complete {n_ready} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(self._ui_cfg())).name}",
+                        )
+                    except Exception:
+                        pass
             self._log(self._t(f"转换完成：{ok} 成功，{len(failed)} 失败。", f"Conversion complete: {ok} succeeded, {len(failed)} failed.")
                          + (self._t(f" 失败示例: {failed[:3]}", f" Failed examples: {failed[:3]}") if failed else ""))
             self.info_var.set(self._t(f"转换完成：{ok} 成功，{len(failed)} 失败。", f"Conversion complete: {ok} succeeded, {len(failed)} failed."))
@@ -401,8 +546,23 @@ class App:
     def _scan(self, silent=False):
         if self.busy: return
         self._save_cfg()
+        source = self.source
         def work():
             cfg = dict(self.task_cfg)
+            if source == "ube":
+                items, manifest = ub.scan(cfg)
+                bu = nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}
+                status = bu.get("status", "")
+                body_state = self._t(*BODY_STATE_LABELS[status]) if status in BODY_STATE_LABELS else (status or self._t("未准备", "Not prepared"))
+                n_conv = sum(1 for i in items if i.status == "converted")
+                n_ready = sum(1 for i in items if i.status == "ready")
+                n_partial = sum(1 for i in items if i.status == "partial")
+                n_pending = len(items) - n_conv - n_ready
+                info = self._t(
+                    f"待转换 {n_pending}（其中部分 Necoco {n_partial}） | 已完整 {n_ready} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
+                    f"Pending {n_pending} (partial Necoco {n_partial}) | Complete {n_ready} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
+                )
+                return {"source": source, "items": items, "manifest": manifest.get("items") or {}, "info": info}
             fb.configure(cfg)
             items = fb.scan_cbbe()
             manifest = fb.manifest_items(cfg)
@@ -416,67 +576,143 @@ class App:
                 f"待转换 {n_pending} | 已有 CBBE/3BA 项目 {n_cbbe} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
                 f"Pending {n_pending} | With CBBE/3BA projects {n_cbbe} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
             )
-            return {"items": items, "manifest": manifest, "info": info}
+            return {"source": source, "items": items, "manifest": manifest, "info": info}
         self._start(work, "scan")
 
     def _apply_filter(self):
         q = self.filter_var.get().strip().lower()
         out = []
         for it in self.items:
-            if self.only_cbbe.get() and it.get("cbbe") != "mod": continue
-            if q and q not in it["base"].lower() and q not in (it.get("plugin") or "").lower(): continue
+            if self.source == "ube":
+                if self.only_ube_pending.get() and not self._is_pending(it):
+                    continue
+                if q and q not in it.set_name.lower() and q not in it.mod.lower() \
+                        and q not in (it.output_file or "").lower():
+                    continue
+            else:
+                if self.only_cbbe.get() and it.get("cbbe") != "mod": continue
+                if q and q not in it["base"].lower() and q not in (it.get("plugin") or "").lower(): continue
             out.append(it)
         self.filtered = out
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.filtered):
-            conv = it["base"].lower() in self.manifest or it.get("_ours")
-            state = it.get("state", "")
-            status = self._t("已转换", "Converted") if conv else self._t(*STATUS_LABELS.get(state, (state, state)))
-            cbbe = self._t(*CBBE_LABELS.get(it.get("cbbe", ""), (it.get("cbbe", ""), it.get("cbbe", ""))))
-            self.tree.insert("", "end", iid=str(i), values=(it["base"], it.get("plugin", ""), it.get("kind", ""),
-                                                             ",".join(map(str, it.get("slots") or [])), cbbe, status))
-        self.count_var.set(self._t(
-            f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {len(self.manifest)}",
-            f"Showing {len(self.filtered)} / {len(self.items)} | Converted {len(self.manifest)}",
-        ))
+            if self.source == "ube":
+                conv = self._is_converted(it)
+                st = "converted" if conv else it.status
+                kind_code = getattr(it, "orig_status", it.status if it.status != "converted" else "ube-only")
+                kind = self._t(*UBE_KIND_LABELS.get(kind_code, (kind_code, kind_code)))
+                status = self._t(*UBE_STATUS_LABELS.get(st, (st, st)))
+                self.tree.insert("", "end", iid=str(i), values=(
+                    it.set_name, it.mod, it.n_sliders, it.missing, kind, status))
+            else:
+                conv = it["base"].lower() in self.manifest or it.get("_ours")
+                state = it.get("state", "")
+                status = self._t("已转换", "Converted") if conv else self._t(*STATUS_LABELS.get(state, (state, state)))
+                cbbe = self._t(*CBBE_LABELS.get(it.get("cbbe", ""), (it.get("cbbe", ""), it.get("cbbe", ""))))
+                self.tree.insert("", "end", iid=str(i), values=(it["base"], it.get("plugin", ""), it.get("kind", ""),
+                                                                 ",".join(map(str, it.get("slots") or [])), cbbe, status))
+        n_conv = sum(1 for it in self.items if self._is_converted(it))
+        if self.source == "ube":
+            self.count_var.set(self._t(
+                f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {n_conv}",
+                f"Showing {len(self.filtered)} / {len(self.items)} | Converted {n_conv}",
+            ))
+        else:
+            self.count_var.set(self._t(
+                f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {n_conv}",
+                f"Showing {len(self.filtered)} / {len(self.items)} | Converted {n_conv}",
+            ))
         self._set_busy(self.busy)
 
     def _selected(self):
         return [self.filtered[int(x)] for x in self.tree.selection() if x.isdigit() and int(x) < len(self.filtered)]
 
     def _select_all(self): self.tree.selection_set(self.tree.get_children())
-    def _select_pending(self): self.tree.selection_set([str(i) for i, it in enumerate(self.filtered) if it["base"].lower() not in self.manifest])
+    def _select_pending(self):
+        self.tree.selection_set([str(i) for i, it in enumerate(self.filtered) if self._is_pending(it)])
 
     def _on_double(self):
         s = self._selected()
         if s:
             it = s[0]
-            messagebox.showinfo(it["base"], self._t(
-                f"Base: {it['base']}\n来源: {it.get('plugin','')}\n类型: {it.get('kind')}\n槽位: {it.get('slots')}\n"
-                f"状态: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE项目: {it.get('set','')}",
-                f"Base: {it['base']}\nSource: {it.get('plugin','')}\nType: {it.get('kind')}\nSlots: {it.get('slots')}\n"
-                f"State: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE project: {it.get('set','')}",
-            ))
+            if self.source == "ube":
+                st = "converted" if self._is_converted(it) else it.status
+                status = self._t(*UBE_STATUS_LABELS.get(st, (st, st)))
+                messagebox.showinfo(it.set_name, self._t(
+                    f"SliderSet: {it.set_name}\n来源模组: {it.mod}\n原滑块: {it.n_sliders}\n缺 Necoco 滑块: {it.missing}\n"
+                    f"状态: {status}\n输出: {it.output_path}\\{it.output_file}\nOSP: {it.osp_path}",
+                    f"SliderSet: {it.set_name}\nSource mod: {it.mod}\nOriginal sliders: {it.n_sliders}\nMissing Necoco sliders: {it.missing}\n"
+                    f"State: {status}\nOutput: {it.output_path}\\{it.output_file}\nOSP: {it.osp_path}",
+                ))
+            else:
+                messagebox.showinfo(it["base"], self._t(
+                    f"Base: {it['base']}\n来源: {it.get('plugin','')}\n类型: {it.get('kind')}\n槽位: {it.get('slots')}\n"
+                    f"状态: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE项目: {it.get('set','')}",
+                    f"Base: {it['base']}\nSource: {it.get('plugin','')}\nType: {it.get('kind')}\nSlots: {it.get('slots')}\n"
+                    f"State: {it.get('state')}\nCBBE/3BA: {it.get('cbbe','')}\nUBE project: {it.get('set','')}",
+                ))
 
     def _convert(self, selected_only):
         if self.busy: return
         if not self.items:
-            messagebox.showinfo("Necoco Tailor Full", self._t("请先点“扫描 CBBE/3BA 服装”。", "Please click 'Scan CBBE/3BA outfits' first.")); return
+            messagebox.showinfo("Necoco Tailor Full", self._t("请先点“扫描服装”。", "Please click 'Scan outfits' first.")); return
         if selected_only:
-            todo = [it for it in self._selected() if it["base"].lower() not in self.manifest]
+            todo = self._selected()
+            if self.source == "ube":
+                todo = [it for it in todo if it.status != "ready"]
+            else:
+                todo = [it for it in todo if self._is_pending(it)]
             if not todo:
                 messagebox.showinfo("Necoco Tailor Full", self._t("请先选择待转换的服装。", "Please select outfits to convert first.")); return
         else:
-            todo = [it for it in self.filtered if it["base"].lower() not in self.manifest]
+            todo = [it for it in self.filtered if self._is_pending(it)]
             if not todo:
                 messagebox.showinfo("Necoco Tailor Full", self._t("当前筛选下没有待转换项。", "There are no pending items in the current filter.")); return
-        if not messagebox.askokcancel(self._t("确认转换", "Confirm conversion"), self._t(
+        if self.source == "ube":
+            redo_sel = any(self._is_converted(it) for it in todo)
+            confirm_text = self._t(
+                f"将把 {len(todo)} 个 UBE 2.0 服装 SliderSet 补全为完整 Necoco 项目。\n"
+                + ("选中的项目包含已转换项，将重新转换并覆盖其项目文件。\n" if redo_sel else "")
+                + "滑块传递只新增缺失的 Necoco 滑块，不重做几何、权重或插件（顺序单线程，每项约 1–3 秒）。\n继续？",
+                f"Complete {len(todo)} UBE 2.0 outfit SliderSet(s) with the missing Necoco sliders.\n"
+                + ("Selected items include already converted projects; they will be re-converted and their project files overwritten.\n" if redo_sel else "")
+                + "Slider transfer only adds the missing Necoco sliders; it does not rebuild geometry, weights or plugins (single-threaded, about 1–3 seconds per item).\nContinue?")
+        else:
+            confirm_text = self._t(
                 f"将把 {len(todo)} 个服装/部件直接转换为完整 Necoco 项目。\n"
                 "这会在后台运行 UBE Tailor 转换引擎（顺序单线程，每项约 5–15 秒）。\n继续？",
                 f"Convert {len(todo)} outfit(s)/part(s) directly to complete Necoco projects.\n"
-                "The UBE Tailor conversion engine runs in the background (single-threaded, about 5–15 seconds per item).\nContinue?")):
+                "The UBE Tailor conversion engine runs in the background (single-threaded, about 5–15 seconds per item).\nContinue?")
+        if not messagebox.askokcancel(self._t("确认转换", "Confirm conversion"), confirm_text):
             return
         self._save_cfg()
+        if self.source == "ube":
+            todo_copy = list(todo)
+            def work_ube():
+                cfg = dict(self.task_cfg)
+                def progress(i, total, it, setname, err):
+                    self.q.put(("progress", (i, total, self._t(f"转换 {i}/{total}: {it.set_name}",
+                                                               f"Converting {i}/{total}: {it.set_name}"))))
+                    if err: self.q.put(("log", f"   !! {it.set_name}: {err}"))
+                made, failed = ub.convert_items(cfg, todo_copy, progress=progress, redo=redo_sel)
+                body_note = ""
+                if cfg.get("unify_body", True):
+                    try:
+                        res = nt.ensure_unified_body_project(cfg, nt.active_mods(cfg))
+                        body_note = res.get("message") or ""
+                    except Exception as e:
+                        body_note = self._t(f"统一裸体项目准备失败: {e}", f"Failed to prepare unified body projects: {e}")
+                note = ""
+                try:
+                    ok, msg = nt.try_enable_output_mod(cfg); note = msg
+                except Exception as e:
+                    note = self._t(f"启用输出模组失败: {e}", f"Failed to enable output mod: {e}")
+                self.q.put(("progress", (len(todo_copy), len(todo_copy), self._t("转换完成", "Conversion complete"))))
+                manifest = nt.load_manifest(nt.output_mod_dir(cfg)).get("items") or {}
+                return {"ok": made, "failed": failed, "enable_note": note, "body_note": body_note,
+                        "manifest": manifest, "source": "ube"}
+            self._start(work_ube, "convert")
+            return
         by_base = {it["base"].lower(): it for it in todo}
         bases = [it["base"] for it in todo]
         def work():
@@ -502,7 +738,9 @@ class App:
             except Exception as e:
                 note = self._t(f"启用输出模组失败: {e}", f"Failed to enable output mod: {e}")
             self.q.put(("progress", (len(bases), len(bases), self._t("转换完成", "Conversion complete"))))
-            return {"ok": len(made), "failed": failed, "enable_note": note, "body_note": body_note}
+            manifest = nt.load_manifest(nt.output_mod_dir(cfg)).get("items") or {}
+            return {"ok": len(made), "failed": failed, "enable_note": note, "body_note": body_note,
+                    "manifest": manifest, "source": "cbbe"}
         self._start(work, "convert")
 
     def _build(self):
