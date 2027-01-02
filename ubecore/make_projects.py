@@ -42,6 +42,8 @@ WORK = os.path.join(env.WORK, "src") if env.WORK else None   # copies of the sou
 K = 8
 OSD_MAGIC = b"\x00DSO"   # BodySlide writes the uint32 'OSD\0' little-endian
 HEEL = "HiHeelz_CBBE"
+HEEL_FIT_MAX = 1.5       # max mean foot fit error accepted as a heel pose
+HEEL_FIT_RATIO = 0.5     # a heel pose must halve the flat-foot fit error
 MIN_GAP, CLIP_BAND = 0.1, 1.5   # anti-clip: keep outfits >= MIN_GAP outside UBE; ignore deeper than CLIP_BAND
 ZAP_SURFACE = 0.5   # feet/hands: hide UBE verts farther than this from the old part's surface
 HEAD_SLOTS = {30, 31, 41, 42, 43, 130, 131, 141, 142, 143}   # always head pieces: never converted
@@ -60,7 +62,37 @@ NECK_Z = 105.0
 #       Curtain references for skirts / capes); outfits that came with a CBBE / 3BA project are unchanged
 #   5 = 2026-11-29: stage 1 reads the outfit's ORIGINAL mesh (never the CBBE version BodySlide built over it);
 #       reference templates read whatever the letter case of their attributes
-METHOD = 5
+#   6 = 2027-01-02: high heels: if the full HiHeelz_CBBE foot does not fit the 3BA feet, fit a partial
+#       heel height (20%..95% in 5% steps) so partially heeled shoes keep feet and footwear aligned
+METHOD = 6
+
+
+def fit_heel_pose(verts, delta, probe):
+    """Fit the UBE foot to the outfit's original 3BA feet.
+
+    The full HiHeelz_CBBE pose is tested first (legacy behaviour).  Some 3BA shoes are authored for a
+    partial high-heel pose (e.g. Dark Mage Thraja_heels at about 60%); if only 0% and 100% are tested,
+    the UBE feet stay flat while the shoe keeps its raised shape and the footwear breaks apart.  For
+    those projects, search partial heel heights with the same fit limits.
+    Returns (heeled vertices, heel fraction, mean fit error), or (None, 0.0, None).
+    """
+    probe = np.asarray(probe, dtype=np.float64)
+    if len(probe) < 30:
+        return None, 0.0, None
+    flat = float(knn(verts, probe)[0][:, 0].mean())
+    full = verts + delta
+    full_fit = float(knn(full, probe)[0][:, 0].mean())
+    if full_fit < HEEL_FIT_MAX and full_fit < HEEL_FIT_RATIO * flat:
+        return full, 1.0, full_fit
+    best_h, best_fit = 0.0, None
+    for i in range(4, 20):                 # 20%..95% in 5% steps; 100% was tested above
+        h = i / 20.0
+        fit = float(knn(verts + h * delta, probe)[0][:, 0].mean())
+        if best_fit is None or fit < best_fit:
+            best_h, best_fit = h, fit
+    if best_fit is not None and best_fit < HEEL_FIT_MAX and best_fit < HEEL_FIT_RATIO * flat:
+        return verts + best_h * delta, best_h, best_fit
+    return None, 0.0, None
 
 
 class HeadPiece(Exception):
@@ -275,15 +307,11 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
     feet = next(r for r in refs if r.key == "feet")
     feet_in = feet in use
     heel_dn = feet.sliders.get(HEEL, (None, None))[1]
-    Vh, heel_fit = None, None
+    Vh, heel_fit, heel_frac = None, None, 0.0
     if heel_dn and heel_dn in feet.osd:
-        cand = feet.verts + feet.osd[heel_dn]
         probe = E_feet if len(E_feet) else stack(
             [gpos[s["block"]][gpos[s["block"]][:, 2] < 8] for s in shapes if s["name"] not in bodies])
-        if len(probe) >= 30:
-            dh = knn(cand, probe)[0][:, 0].mean()
-            if dh < 0.5 * knn(feet.verts, probe)[0][:, 0].mean() and dh < 1.5:
-                Vh = cand
+        Vh, heel_frac, heel_fit = fit_heel_pose(feet.verts, feet.osd[heel_dn], probe)
     # Stockings, pantyhose, bodystockings (a piece that does not take the feet slot 37) are often made in a high-heel
     # pose. Barefoot - or in flat shoes - the game shows the flat skin feet, and the heel-posed foot part hangs
     # under them. Find the heel height that fits the piece and pull its foot part onto the flat UBE foot; the
@@ -559,9 +587,14 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
         f.write("\n".join(L))
     n_tr = sum(1 for rows in data_for.values() for r in rows if r[2] is None)
     fit = None if field.body_fit is None else round(float(field.body_fit.mean()), 3)
+    heel_info = ""
+    if Vh is not None:
+        heel_info = (f", HEELS (feet fit {heel_fit}, heel {round(heel_frac * 100)}%)"
+                     if heel_fit is not None else ", HEELS (outfit pose)")
     log(f"== {set_name}: shapes {len(shapes)} (old body {sorted(bodies)}), UBE parts {[r.key for r in use]}, "
         f"hidden {hidden}, slider data {n_tr}, body fit {fit}, pushed out {pushed}"
-        + (f", FLAT FEET (heel-posed foot part pulled onto the flat foot, heel {flat[2]})" if flat is not None else "") + (f", HEELS (feet fit {heel_fit})" if Vh is not None and heel_fit is not None else ", HEELS (outfit pose)" if Vh is not None else ""))
+        + (f", FLAT FEET (heel-posed foot part pulled onto the flat foot, heel {flat[2]})" if flat is not None else "")
+        + heel_info)
     return set_name
 
 
