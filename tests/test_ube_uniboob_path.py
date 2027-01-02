@@ -181,7 +181,7 @@ def test_pure_helpers():
     import necoco_full_tailor as cli
     import necoco_full_gui as gui
 
-    assert nt.VERSION == "0.6.2"
+    assert nt.VERSION == "0.6.3"
     assert nt.DEFAULT_CONFIG.get("uniboob_ref") == UNIBOOB_REF
 
     # chest weight: full at the bust, zero well away from it; back and lower/upper body untouched

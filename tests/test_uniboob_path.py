@@ -383,7 +383,7 @@ def worker_main(work: Path, mode: str):
 def test_mode_helpers():
     import nt_core as nt
     import full_bridge as fb
-    assert nt.VERSION == "0.6.2"
+    assert nt.VERSION == "0.6.3"
     assert nt.DEFAULT_CONFIG.get("uniboob_ref") == UNIBOOB_REF
     import ube_uniboob as uu_defaults
     assert uu_defaults.UNIBOOB_SLIDER_DEFAULT == 0.0
