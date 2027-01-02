@@ -1,4 +1,4 @@
-# Necoco Tailor Full 0.6.2
+# Necoco Tailor Full 0.6.3
 
 **CBBE / CBBE 3BA (including the UniBoob binder reference) / UBE 2.0 (including UniBoob binder) outfits → complete Necoco in one batch step.**
 
@@ -11,6 +11,13 @@ Downloads: [GitHub Releases](https://github.com/liuwenhao745-cloud/necoco-tailor
 **New in 0.4.0:** **UniBoob (binder) reference mode** — CBBE/3BA tops, shirts, bodysuits and dresses that originally wrap the whole chest can be refitted against the UBE UniBoob reference so the fabric bridges across the breasts like a binder. The output is still a Necoco project with the Necoco sliders, weights and anti-clip.
 
 **New in 0.5.0:** **UBE 2.0 input also supports the UniBoob binder** — the fourth source `UBE 2.0 → Necoco (UniBoob binder)` reshapes chest-covering UBE 2.0 tops and dresses against `UBE 2.0 Uni_everything`, keeps all original UBE slider data intact, and continues to add the missing Necoco sliders.
+
+**Fixed in 0.6.3:**
+
+- **High-heel footwear alignment:** the old heel check tried only a flat foot and `HiHeelz_CBBE` at 100%. Dark Mage's `Thraja_heels` actually needs about **60%** heel: the mean foot-to-source-3BA-feet error is **3.752** flat and **2.371** at 100%, so the old condition (`<1.5` and under half the flat error) rejected both. The generated UBE feet stayed flat while the shoe kept its raised shape, so in game the foot did not enter the shoe and the shoe looked like scattered pieces. The converter now still tests the full 100% heel first, then fits a partial height from **20%–95%** in 5% steps when needed. `Thraja_heels` chooses **60%** (error **0.148**, foot sole height matching the source 3BA foot); Fairy Queen `shoes1`/`shoes2` choose **100%** (error about **0.353**).
+- **Existing results still need re-conversion, rebuild and collect:** this changes project generation only; already-created 0.6.2 heel projects are not rewritten automatically. Re-convert the outfits with 0.6.3 (all conversions redo by default), rebuild in BodySlide and use **Collect BodySlide results**. The fitted heel height is baked into the UBE `Feet` shape, so generated projects no longer keep the `HiHeelz_CBBE` slider that could put the foot back into a flat pose.
+- The conversion method in `ubecore/make_projects.py` is bumped from 5 to 6; the log now reports the heel height used, e.g. `HEELS (feet fit 0.148, heel 60%)`.
+- New `tests/test_heel_fit.py`: verifies that a flat foot is not misclassified as heeled, Dark Mage `Thraja_heels` chooses 60%, Fairy Queen `shoes1`/`shoes2` choose 100%, and their isolated outputs align the `Feet` shape with the source 3BA feet without generating a `HiHeelz_CBBE` slider.
 
 **Fixed in 0.6.2:**
 
@@ -376,9 +383,17 @@ Changing MO2/profile requires restarting the tool. The GUI writes its configurat
 - The default full build rebuilds the entire group (~820 items) and may take a long time; use **Unified body only** / `build --body-only` when outfits were already built.
 - Auto Build requires launching the tool from MO2's virtual file system. The real MO2 VFS + in-game visual result were not part of automated tests.
 
-## Tested with 0.6.2
+## Tested with 0.6.3
 
 > Metric note: the cleavage dip is measured on the **front (+Y)** chest section as side-bust foremost Y minus centre-bust foremost Y. A positive value means the centre is recessed (a cleavage); smaller or negative values mean a binder bridge. **0.5.1 and earlier tests mistakenly treated -Y (the back) as the front, so historical numbers below such as 1.060 → 0.076 and 0.041 → -0.406 are kept only as history and use the wrong metric; the corrected results are in the 0.6.2 section.**
+
+### 0.6.3 current tests: high-heel alignment for Dark Mage and Fairy Queen
+
+- **All seven automated tests pass:** `test_body_hide.py`, `test_uniboob_path.py`, `test_ube_uniboob_path.py`, `test_ube_path.py`, `test_find_mo2_ini.py`, `test_convert_parallel.py` and the new `test_heel_fit.py`. Existing chest, lower-body, slider, path and parallel-conversion behaviour is unchanged.
+- **Heel detection:** in an isolated output, `test_heel_fit.py` rejects the flat-foot control; `Caenarvon\Thraja\Thraja_heels` chooses **60%** (initial error **0.148**, generated `Feet` error **0.148**, `Feet` minimum **-4.915** versus about **-4.889** for the source 3BA feet); `Coco_Cloths\Fairy_Queen\shoes1` and `shoes2` both choose **100%** (error **0.353**, `Feet` minimum **-8.345**). None of the three projects contains a `HiHeelz_CBBE` slider any more.
+- **No false positives on flat feet:** a flat-foot input reports no heel fit; in a scan of 37 shoe-like projects with a clean source `Feet` shape, continuous-height fitting finds half-heel projects missed by the old logic while the flat `Cinder Phantom - Shoes` stays flat.
+- **Visual check:** offline top and side renders of the isolated ShapeData NIFs show the foot sitting inside the `Thraja_heels` heel with straps and heel wrap matching the original, and Fairy Queen in its raised heel pose. This is an offline mesh render, not a new in-game screenshot.
+- **Limits:** the user's actual output mod was not rewritten and no real BodySlide build was run in this round; re-convert the outfits with 0.6.3, rebuild and collect before checking in game. The absolute error limit remains **1.5**, so a few extreme boots whose source feet differ more may still need individual review.
 
 ### 0.6.2 current tests: lifted binder centre, outer bust follows the body, body and lower body complete
 

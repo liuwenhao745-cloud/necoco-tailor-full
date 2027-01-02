@@ -7,7 +7,7 @@ here (wrapped by ube_bridge). This module owns the output-mod manifest,
 BodySlide group build/collection, MO2 priority handling, and (since 0.2.0)
 automatic generation and collection of the unified UBE Necoco naked body.
 
-Version 0.6.2 - 2027-01-01
+Version 0.6.3 - 2027-01-02
 """
 from __future__ import annotations
 
@@ -63,9 +63,12 @@ from i18n import choose as _choose, normalize_lang
 #        the three garment sliders default to 0 (no preset values); and the UniBoob
 #        body is never statically removed, so no body part goes missing (where the
 #        body pokes through it stays visible).
+# 0.6.3: high-heel footwear: when the full HiHeelz_CBBE foot does not fit the source
+#        3BA feet, fit a partial heel height (20%-95%) so UBE feet and heeled shoes
+#        stay aligned.  Re-convert old projects before rebuilding and collecting.
 # The unified-body fingerprint keeps the 0.2.0 format tag so upgrading the tool
 # does not invalidate an already prepared/built unified body.
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 # Bumped whenever a UniBoob conversion changes what the generated project
 # contains.  Older UniBoob records are then treated as pending so they are
 # reconverted instead of silently keeping the old geometry/slider data.

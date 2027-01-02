@@ -1,6 +1,6 @@
 # Building / running from source
 
-This archive contains the source code of Necoco Tailor Full 0.6.2 (plain Python),
+This archive contains the source code of Necoco Tailor Full 0.6.3 (plain Python),
 without the bundled Python runtime or PyNifly binaries. It supports CBBE/3BA outfits
 (adapted UBE Tailor engine), the CBBE/3BA UniBoob (binder) reference mode and UBE 2.0
 outfits (kNN slider transfer, optionally with the UniBoob chest reshape).
