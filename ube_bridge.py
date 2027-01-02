@@ -2,11 +2,12 @@
 """UBE 2.0 outfit -> complete Necoco project support (former Necoco Tailor 0.1.0).
 
 The CBBE/3BA path (full_bridge + ubecore) builds a new mesh from a CBBE/3BA
-source.  Outfits that are already UBE 2.0 have nothing to convert geometry-wise:
-they only miss the Necoco slider data.  This module keeps that original
-"transfer the body's sliders to the outfit with kNN" workflow, now inside
-Necoco Tailor Full and using the same output mod, BodySlide group, unified
-body, manifest and build/collect pipeline.
+source.  Outfits that are already UBE 2.0 only miss the Necoco slider data in
+the normal mode; this module keeps that original "transfer the body's sliders
+to the outfit with kNN" workflow, now inside Necoco Tailor Full and using the
+same output mod, BodySlide group, unified body, manifest and build/collect
+pipeline.  Since 0.5.0 the "uniboob" field mode additionally applies the
+front-chest UniBoob reshape (ube_uniboob.py) while preserving the UBE sliders.
 
 Nothing in the active clothing mods is modified: a new "Necoco Auto - ..." OSP,
 a private OSD and a copy of the source NIF are written to the output mod.
@@ -81,22 +82,42 @@ def exclude_reason(item: nt.OutfitItem, cfg: dict, out_dir: Path | None = None) 
     return ""
 
 
-def _mark_converted(items: list[nt.OutfitItem], mf: dict) -> None:
+def _rec_mode(rec) -> str:
+    if isinstance(rec, dict):
+        mode = str(rec.get("conversion_mode") or "normal")
+        if mode == "uniboob" and int(rec.get("uniboob_version", 0) or 0) < nt.UNIBOOB_VERSION:
+            return "normal"
+        return mode
+    return "normal"
+
+
+def _mark_converted(items: list[nt.OutfitItem], mf: dict, field_mode: str = "normal") -> None:
+    """Mark records of this source as converted.
+
+    The normal UBE source keeps its original rule (any conversion record counts).
+    The UniBoob source only accepts a record that was itself converted with
+    field_mode="uniboob", so normal UBE conversions show up as pending and can be
+    upgraded without an extra --redo.
+    """
     recs = mf.get("items") or {}
     for it in items:
         rec = recs.get(it.key)
-        if isinstance(rec, dict) and not rec.get("superseded_by_unified_body"):
+        if (isinstance(rec, dict) and not rec.get("superseded_by_unified_body")
+                and (field_mode != "uniboob" or _rec_mode(rec) == "uniboob")):
             it.orig_status = it.status
             it.status = "converted"
             it.note = nt._L("已被本工具转换", "Converted by this tool")
 
 
-def scan(cfg: dict, progress=None):
+def scan(cfg: dict, progress=None, field_mode: str = "normal"):
     """Scan active mods for convertible UBE 2.0 outfits.
 
     Returns (items, manifest).  `items` are nt_core.OutfitItem objects with
     status: ube-only / partial / ready / converted.
     """
+    mode = (field_mode or "normal").lower()
+    if mode not in ("normal", "uniboob"):
+        raise ValueError(f"unknown field mode: {field_mode!r}")
     mods = nt.active_mods(cfg)
     body_osp = nt.find_body_project(cfg, mods)
     body = nt.BodyRef(body_osp)
@@ -108,41 +129,66 @@ def scan(cfg: dict, progress=None):
         if exclude_reason(it, cfg, out_dir):
             continue
         keep.append(it)
-    _mark_converted(keep, mf)
+    _mark_converted(keep, mf, field_mode=mode)
     return keep, mf
 
 
 def pending_for_conversion(items: list[nt.OutfitItem], manifest: dict,
-                           redo: bool = False) -> list[nt.OutfitItem]:
+                           redo: bool = False, field_mode: str = "normal") -> list[nt.OutfitItem]:
+    mode = (field_mode or "normal").lower()
+    if mode not in ("normal", "uniboob"):
+        raise ValueError(f"unknown field mode: {field_mode!r}")
     out = []
     recs = manifest.get("items") or {}
     for it in items:
-        if it.status == "ready":
-            continue
-        done = it.key in recs and not (recs.get(it.key) or {}).get("superseded_by_unified_body")
+        if mode == "uniboob":
+            # An item that already has every Necoco slider still needs its chest
+            # reshaped.  Normal UBE records are upgraded automatically; UniBoob
+            # records are only redone with redo=True.
+            rec = recs.get(it.key)
+            done = (isinstance(rec, dict) and not rec.get("superseded_by_unified_body")
+                    and _rec_mode(rec) == "uniboob")
+        else:
+            if it.status == "ready":
+                continue
+            done = it.key in recs and not (recs.get(it.key) or {}).get("superseded_by_unified_body")
         if done and not redo:
             continue
         out.append(it)
     return out
 
 
-def convert_items(cfg: dict, items: list[nt.OutfitItem], progress=None, redo: bool = False):
+def convert_items(cfg: dict, items: list[nt.OutfitItem], progress=None, redo: bool = False,
+                  field_mode: str = "normal"):
     """Convert scanned UBE outfits to full Necoco projects in the output mod.
 
     progress(index, total, item, new_set_name, error) is called after each item.
     Returns (made_count, failed[(set_name, error)]).
     """
+    mode = (field_mode or "normal").lower()
+    if mode not in ("normal", "uniboob"):
+        raise ValueError(f"unknown field mode: {field_mode!r}")
     mods = nt.active_mods(cfg)
     body = nt.BodyRef(nt.find_body_project(cfg, mods))
     out_dir = nt.output_mod_dir(cfg)
     out_dir.mkdir(parents=True, exist_ok=True)
     shape_index = nt.build_shape_index(cfg, mods)
+    manifest = nt.load_manifest(out_dir)
+    recs = manifest.get("items") or {}
     made = 0
     failed: list[tuple[str, str]] = []
     total = len(items)
     for idx, it in enumerate(items, 1):
         try:
-            rec = nt.convert_item(it, body, cfg, out_dir, shape_index, redo=redo)
+            use_redo = bool(redo)
+            if mode == "uniboob":
+                old = recs.get(it.key)
+                # Switching an item from the normal UBE conversion to UniBoob
+                # overwrites the same "Necoco Auto - ..." project automatically.
+                if isinstance(old, dict) and _rec_mode(old) != "uniboob":
+                    use_redo = True
+            rec = nt.convert_item(it, body, cfg, out_dir, shape_index, redo=use_redo,
+                                  field_mode=mode)
             made += 1
             if progress:
                 progress(idx, total, it, rec.get("new_set"), None)

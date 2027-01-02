@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Necoco Tailor Full - CLI: CBBE/3BA or UBE 2.0 clothing -> complete Necoco projects.
+"""Necoco Tailor Full - CLI: CBBE/3BA, UniBoob or UBE 2.0 clothing -> complete Necoco projects.
 
 This wraps an adapted copy of Desertravel's UBE Tailor conversion engine (GPLv3)
 for CBBE/3BA input, and keeps the former Necoco Tailor 0.1.0 kNN transfer for
-outfits that are already UBE 2.0.  No plugin/ESP redirect is needed in either path.
+outfits that are already UBE 2.0.  UBE 2.0 outfits can also use the UniBoob
+(binder) chest reshape.  No plugin/ESP redirect is needed in either path.
 Use `--lang en` anywhere on the command line (or set "language": "en" in
 settings.json) for English output.
 """
@@ -88,6 +89,8 @@ def cfg_from_args(args):
         cfg["output_mod"] = str(Path(args.out_dir).resolve())
     if getattr(args, "no_unify_body", False):
         cfg["unify_body"] = False
+    if getattr(args, "uniboob_ref", None):
+        cfg["uniboob_ref"] = args.uniboob_ref.strip()
     if _CLI_LANG_OVERRIDE:
         cfg["language"] = _CLI_LANG_OVERRIDE
     cfg["language"] = i18n.normalize_lang(cfg.get("language", "zh"))
@@ -96,10 +99,13 @@ def cfg_from_args(args):
     return cfg
 
 
-def state_label(it, manifest):
-    if it["base"].lower() in manifest:
-        return "converted"
-    if it.get("_ours"):
+def state_label(it, manifest, mode="normal"):
+    rec = manifest.get(it["base"].lower())
+    if rec is not None:
+        if mode != "uniboob" or fb.item_mode(rec) == "uniboob":
+            return "converted"
+        return "converted-normal"
+    if it.get("_ours") and mode != "uniboob":
         return "converted"
     return it.get("state", "")
 
@@ -110,35 +116,37 @@ def scan_items(cfg):
     return items, manifest
 
 
-def show_items(items, manifest, limit=80):
+def show_items(items, manifest, limit=80, mode="normal"):
     if T("zh", "en") == "zh":
         print(f"{'状态':<10} {'CBBE项目':<9} {'类型':<8} {'Base（服装/部件）':<52} {'槽位'}")
     else:
         print(f"{'State':<10} {'CBBE':<9} {'Kind':<8} {'Base (outfit/part)':<52} {'Slots'}")
     print("-" * 120)
     for it in items[:limit]:
-        print(f"{state_label(it, manifest):<10} {it.get('cbbe') or '-':<9} {it.get('kind',''):<8} "
+        print(f"{state_label(it, manifest, mode):<10} {it.get('cbbe') or '-':<9} {it.get('kind',''):<8} "
               f"{it['base'][:52]:<52} {it.get('slots')}")
     if len(items) > limit:
         print(T(f"... 还有 {len(items) - limit} 项；用 --filter 缩小范围",
                 f"... {len(items) - limit} more item(s); use --filter to narrow the list"))
 
 
-def ube_state_label(it, manifest) -> str:
+def ube_state_label(it, manifest, mode: str = "normal") -> str:
     rec = (manifest.get("items") or {}).get(it.key)
     if isinstance(rec, dict) and not rec.get("superseded_by_unified_body"):
-        return "converted"
+        if mode != "uniboob" or fb.item_mode(rec) == "uniboob":
+            return "converted"
+        return "converted-normal"
     return it.status
 
 
-def show_ube_items(items, manifest, limit=80):
+def show_ube_items(items, manifest, limit=80, mode: str = "normal"):
     if T("zh", "en") == "zh":
-        print(f"{'状态':<12} {'原滑块':>6} {'缺':>4} {'来源模组':<38} {'UBE 服装 SliderSet'}")
+        print(f"{'状态':<16} {'原滑块':>6} {'缺':>4} {'来源模组':<38} {'UBE 服装 SliderSet'}")
     else:
-        print(f"{'State':<12} {'Sliders':>7} {'Miss':>4} {'Source mod':<38} {'UBE outfit SliderSet'}")
+        print(f"{'State':<16} {'Sliders':>7} {'Miss':>4} {'Source mod':<38} {'UBE outfit SliderSet'}")
     print("-" * 125)
     for it in items[:limit]:
-        print(f"{ube_state_label(it, manifest):<12} {it.n_sliders:>7} {it.missing:>4} "
+        print(f"{ube_state_label(it, manifest, mode):<16} {it.n_sliders:>7} {it.missing:>4} "
               f"{it.mod[:38]:<38} {it.set_name[:70]}")
     if len(items) > limit:
         print(T(f"... 还有 {len(items) - limit} 项；用 --filter 缩小范围",
@@ -175,22 +183,25 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(
         prog="necoco_full_tailor",
-        description=T("Necoco Tailor Full - CBBE/3BA 或 UBE 2.0 服装 → 完整 Necoco（支持 --lang zh|en）",
-                      "Necoco Tailor Full - CBBE/3BA or UBE 2.0 outfits → complete Necoco (supports --lang zh|en)"),
+        description=T("Necoco Tailor Full - CBBE/3BA、UniBoob 或 UBE 2.0 服装 → 完整 Necoco（支持 --lang zh|en）",
+                      "Necoco Tailor Full - CBBE/3BA, UniBoob or UBE 2.0 outfits → complete Necoco (supports --lang zh|en)"),
     )
     ap.add_argument("--settings", help=T("自定义 settings.json 路径", "custom settings.json path"))
     ap.add_argument("--mo2", help=T("MO2 根目录", "MO2 root folder"))
     ap.add_argument("--profile", help=T("MO2 profile", "MO2 profile"))
     ap.add_argument("--out-dir", help=T("测试用：绝对输出目录，不修改 modlist", "test only: absolute output folder; does not edit modlist"))
     ap.add_argument("--no-unify-body", action="store_true", help=T("关闭自动统一裸体到 UBE Necoco", "disable automatic UBE Necoco body unification"))
+    ap.add_argument("--uniboob-ref", metavar="SLIDERSET",
+                    help=T("UniBoob 模式使用的参考 ShapeData 名（默认 UBE 2.0 Uni_everything）",
+                           "UniBoob mode reference ShapeData name (default UBE 2.0 Uni_everything)"))
     ap.add_argument("--lang", metavar="zh|en", help=T("界面/输出语言（可在命令任意位置指定）", "interface/output language (may be placed anywhere on the command line)"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     ps = sub.add_parser("scan", help=T("扫描可转换服装", "scan convertible outfits"))
     ps.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
-    ps.add_argument("--source", choices=("cbbe", "ube"), default="cbbe",
-                    help=T("扫描来源：cbbe（CBBE/3BA → Necoco）或 ube（UBE 2.0 → Necoco 滑块传递）",
-                           "input source: cbbe (CBBE/3BA → Necoco) or ube (UBE 2.0 → Necoco slider transfer)"))
+    ps.add_argument("--source", choices=("cbbe", "ube", "uniboob", "ube-uniboob"), default="cbbe",
+                    help=T("扫描来源：cbbe（CBBE/3BA → Necoco）、uniboob（CBBE/3BA 束胸 UniBoob 参考）、ube（UBE 2.0 → Necoco 滑块传递）或 ube-uniboob（UBE 2.0 束胸 UniBoob）",
+                           "input source: cbbe (CBBE/3BA → Necoco), uniboob (CBBE/3BA → Necoco with the UniBoob reference), ube (UBE 2.0 → Necoco slider transfer) or ube-uniboob (UBE 2.0 → Necoco UniBoob binder)"))
     ps.add_argument("--status", help=T("按状态筛选（如 pending / converted；UBE：ube-only / partial / ready / converted）",
                                        "filter by state (e.g. pending / converted; UBE: ube-only / partial / ready / converted)"))
     ps.add_argument("--all-cbbe", action="store_true", help=T("也包括没有 CBBE/3BA BodySlide 项目、需先生成 CBBE 项目的服装",
@@ -202,11 +213,18 @@ def main(argv=None):
     pc.add_argument("--filter", help=T("按名称/插件筛选", "filter by name/plugin"))
     pc.add_argument("--all", action="store_true", help=T("转换全部", "convert all"))
     pc.add_argument("--limit", type=int, help=T("最多转换数量", "maximum number of items"))
-    pc.add_argument("--source", choices=("cbbe", "ube"), default="cbbe",
-                    help=T("转换来源：cbbe（CBBE/3BA → Necoco）或 ube（UBE 2.0 → Necoco 滑块传递）",
-                           "input source: cbbe (CBBE/3BA → Necoco) or ube (UBE 2.0 → Necoco slider transfer)"))
-    pc.add_argument("--redo", action="store_true", help=T("（UBE 来源）也重新转换已转换的项",
-                                                          "(UBE source) re-convert items already converted by this tool"))
+    pc.add_argument("--source", choices=("cbbe", "ube", "uniboob", "ube-uniboob"), default="cbbe",
+                    help=T("转换来源：cbbe（CBBE/3BA → Necoco）、uniboob（CBBE/3BA 束胸 UniBoob 参考）、ube（UBE 2.0 → Necoco 滑块传递）或 ube-uniboob（UBE 2.0 束胸 UniBoob）",
+                           "input source: cbbe (CBBE/3BA → Necoco), uniboob (CBBE/3BA → Necoco with the UniBoob reference), ube (UBE 2.0 → Necoco slider transfer) or ube-uniboob (UBE 2.0 → Necoco UniBoob binder)"))
+    redo_grp = pc.add_mutually_exclusive_group()
+    redo_grp.add_argument("--redo", action="store_true",
+                          help=T("重新转换已转换项（当前默认开启，保留为兼容参数）",
+                                 "re-convert already converted items (now the default; kept for compatibility)"))
+    redo_grp.add_argument("--no-redo", action="store_true",
+                          help=T("只转换尚未转换的项，跳过已转换项",
+                                 "only convert items not converted yet (skip already converted ones)"))
+    pc.add_argument("--workers", type=int, help=T("并行转换的进程数（默认读取 settings 的 convert_workers，未设置为 1）",
+                                                  "number of parallel conversion processes (default: convert_workers in settings, else 1)"))
     pc.add_argument("--all-cbbe", action="store_true", help=T("也转换需要 stage1（先生成 CBBE 项目）的服装",
                                                                "also convert outfits requiring stage1 (CBBE project generation)"))
     pc.add_argument("--kind", help="clothing / jewelry / device / body")
@@ -236,6 +254,8 @@ def main(argv=None):
         print("UBE Tailor core:", getattr(fb.env, "VERSION", "?"), "| READY:", fb.env.READY)
         print("output:", fb.env.OUT_MOD, "| group:", fb.mp.GROUP)
         print("body refs:", [(r[0], r[2]) for r in fb.env.UBE_PARTS])
+        print("UniBoob reference:", cfg.get("uniboob_ref") or fb.UNIBOOB_REF_DEFAULT,
+              "| UBE 2.0 common reference: 3BA to UBE 2.0")
         refs = fb.load_necoco_refs()
         for r in refs:
             print(" Ref:", r.key, r.shape, len(r.verts), "verts", len(r.sliders), "sliders")
@@ -299,23 +319,28 @@ def main(argv=None):
                 return collect_exit_code(cfg, msgs)
             return 1
         source = getattr(args, "source", "cbbe")
-        if source == "ube" and args.cmd == "scan":
-            items, manifest = ub.scan(cfg)
+        mode = "uniboob" if source == "uniboob" else "normal"
+        is_ube_source = source in ("ube", "ube-uniboob")
+        ube_mode = "uniboob" if source == "ube-uniboob" else "normal"
+        if is_ube_source and args.cmd == "scan":
+            items, manifest = ub.scan(cfg, field_mode=ube_mode)
             if getattr(args, "status", None):
-                items = [i for i in items if ube_state_label(i, manifest) == args.status]
+                items = [i for i in items if ube_state_label(i, manifest, ube_mode) == args.status]
             if args.filter:
                 q = args.filter.lower()
                 items = [i for i in items if q in i.set_name.lower() or q in i.mod.lower()
                          or q in (i.output_file or "").lower()]
             from collections import Counter
-            print(T("状态: ", "states: "), dict(Counter(ube_state_label(i, manifest) for i in items)))
+            print(T("状态: ", "states: "), dict(Counter(ube_state_label(i, manifest, ube_mode) for i in items)))
             print(T("总数: ", "total: "), len(items))
-            show_ube_items(items, manifest, args.show)
+            show_ube_items(items, manifest, args.show, mode=ube_mode)
             return 0
-        if source == "ube" and args.cmd == "convert":
+        if is_ube_source and args.cmd == "convert":
+            use_redo = not bool(getattr(args, "no_redo", False))
             mods = nt.active_mods(cfg)
-            items, manifest = ub.scan(cfg)
-            pending = ub.pending_for_conversion(items, manifest, redo=bool(getattr(args, "redo", False)))
+            items, manifest = ub.scan(cfg, field_mode=ube_mode)
+            pending = ub.pending_for_conversion(items, manifest, redo=use_redo,
+                                                field_mode=ube_mode)
             if args.filter:
                 q = args.filter.lower()
                 pending = [i for i in pending if q in i.set_name.lower() or q in i.mod.lower()
@@ -323,10 +348,21 @@ def main(argv=None):
             if args.limit:
                 pending = pending[:args.limit]
             if not pending:
-                print(T("没有待转换的 UBE 服装项。", "No pending UBE outfits to convert."))
+                print(T("没有可转换的 UBE 服装项。", "No UBE outfits to convert."))
                 return 0
-            print(T(f"待转换: {len(pending)} 个 UBE SliderSet（kNN 滑块传递，约 1–3 秒/项；只补全缺失的 Necoco 滑块，不重做几何/权重）",
-                    f"To convert: {len(pending)} UBE SliderSet(s) (kNN slider transfer, about 1–3 s each; adds missing Necoco sliders only, no geometry/weight rebuild)"))
+            if ube_mode == "uniboob":
+                ref_name = cfg.get("uniboob_ref") or fb.UNIBOOB_REF_DEFAULT
+                print(T(
+                    f"将转换: {len(pending)} 个 UBE SliderSet（UniBoob 束胸几何 + kNN 滑块传递，参考 {ref_name}；"
+                    "保留原有 UBE 滑块，并补全缺失的 Necoco 滑块；约 2–8 秒/项。"
+                    "鞋、手套、敞开胸口或没有胸部布料的项目会失败，请只选覆盖胸口的上衣/连衣裙）",
+                    f"To convert: {len(pending)} UBE SliderSet(s) (UniBoob chest geometry + kNN slider transfer, "
+                    f"reference {ref_name}; keeps the original UBE sliders and adds missing Necoco sliders; "
+                    "about 2–8 s each. Shoes, gloves, open-front and non-chest items will fail - select only "
+                    "chest-covering tops/dresses)"))
+            else:
+                print(T(f"将转换: {len(pending)} 个 UBE SliderSet（kNN 滑块传递，约 1–3 秒/项；只补全缺失的 Necoco 滑块，不重做几何/权重）",
+                        f"To convert: {len(pending)} UBE SliderSet(s) (kNN slider transfer, about 1–3 s each; adds missing Necoco sliders only, no geometry/weight rebuild)"))
             t0 = time.time()
 
             def ube_progress(i, total, it, setname, err):
@@ -335,7 +371,7 @@ def main(argv=None):
                     print("   !! " + err)
 
             made, failed = ub.convert_items(cfg, pending, progress=ube_progress,
-                                            redo=bool(getattr(args, "redo", False)))
+                                            redo=use_redo, field_mode=ube_mode)
             print(T(f"完成: {made} 成功, {len(failed)} 失败, 用时 {round(time.time()-t0,1)}s",
                     f"Done: {made} succeeded, {len(failed)} failed, {round(time.time()-t0,1)}s"))
             for x in failed[:20]:
@@ -385,28 +421,33 @@ def main(argv=None):
             if args.status:
                 items = [i for i in items if state_label(i, manifest) == args.status or i.get("state") == args.status]
             from collections import Counter
-            print("states:", dict(Counter(state_label(i, manifest) for i in items)))
+            print("states:", dict(Counter(state_label(i, manifest, mode) for i in items)))
             print("total:", len(items))
-            show_items(items, manifest, args.show)
+            show_items(items, manifest, args.show, mode=mode)
             return 0
         if args.cmd == "convert":
+            use_redo = not bool(getattr(args, "no_redo", False))
             items, manifest = scan_items(cfg)
             items = [i for i in items if i.get("state") != "native"]
             if not args.all_cbbe:
                 items = [i for i in items if i.get("cbbe") == "mod"]
             if args.kind:
                 items = [i for i in items if i.get("kind") == args.kind]
-            items = [i for i in items if i["base"].lower() not in manifest]
+            items = fb.select_cbbe_items(items, manifest, mode, redo=use_redo)
             if args.filter:
                 q = args.filter.lower()
                 items = [i for i in items if q in i["base"].lower() or q in (i.get("plugin") or "").lower()]
             if args.limit:
                 items = items[:args.limit]
             if not items:
-                print(T("没有待转换项。", "No pending items to convert."))
+                print(T("没有可转换项。", "No items to convert."))
                 return 0
-            print(T(f"待转换: {len(items)} 项（顺序单线程；每套约 5–15 秒，含 stage1 的或无 CBBE 项目的可能更久）",
-                    f"To convert: {len(items)} item(s) (single-threaded; about 5–15 seconds each; stage1 or missing CBBE projects may take longer)"))
+            workers = max(1, int(getattr(args, "workers", None) or cfg.get("convert_workers") or 1))
+            if mode == "uniboob":
+                print(T(f"UniBoob 模式：使用束胸参考 {cfg.get('uniboob_ref') or fb.UNIBOOB_REF_DEFAULT}（仅 CBBE/3BA）",
+                        f"UniBoob mode: using the binder reference {cfg.get('uniboob_ref') or fb.UNIBOOB_REF_DEFAULT} (CBBE/3BA only)"))
+            print(T(f"将转换: {len(items)} 项（{workers} 个进程并行；每套约 5–15 秒，含 stage1 的或无 CBBE 项目的可能更久）",
+                    f"To convert: {len(items)} item(s) ({workers} parallel process(es); about 5–15 seconds each; stage1 or missing CBBE projects may take longer)"))
             by_base = {i["base"].lower(): i for i in items}
             bases = [i["base"] for i in items]
             t0 = time.time()
@@ -419,7 +460,8 @@ def main(argv=None):
                 if err:
                     print("   !! " + err)
 
-            made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress)
+            made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress, field_mode=mode,
+                                                     workers=workers)
             print(T(f"完成: {len(made)} 成功, {len(failed)} 失败, 用时 {round(time.time()-t0,1)}s",
                     f"Done: {len(made)} succeeded, {len(failed)} failed, {round(time.time()-t0,1)}s"))
             for x in failed[:20]:

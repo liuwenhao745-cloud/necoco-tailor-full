@@ -127,7 +127,7 @@ class App:
         self.cfg = nt.ensure_config(nt.load_config())
         self.lang = i18n.normalize_lang(self.cfg.get("language", "zh"))
         nt.set_language(self.lang)
-        self.source = "cbbe"           # "cbbe" or "ube"
+        self.source = "cbbe"           # "cbbe", "ube", "uniboob" or "ube_uniboob"
         self.items = []
         self.filtered = []
         self.manifest = {}
@@ -144,8 +144,8 @@ class App:
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._log(self._t(f"Necoco Tailor Full {nt.VERSION} 已启动。", f"Necoco Tailor Full {nt.VERSION} started."))
-        self._log(self._t("CBBE/3BA 服装走完整几何转换；UBE 2.0 服装走滑块传递（补全缺失的 Necoco 滑块）。两条路径都无需插件/ESP重定向。",
-                          "CBBE/3BA outfits use the full geometry converter; UBE 2.0 outfits use slider transfer (adds the missing Necoco sliders). Neither path needs a plugin/ESP redirect."))
+        self._log(self._t("CBBE/3BA 服装走完整几何转换（可选 UniBoob 束胸参考）；UBE 2.0 服装可只补全缺失滑块，也可用 UniBoob 束胸重塑胸口。两条路径都无需插件/ESP重定向。",
+                          "CBBE/3BA outfits use the full geometry converter (optionally with the UniBoob binder reference); UBE 2.0 outfits can transfer the missing Necoco sliders or reshape the chest with the UniBoob binder. Neither path needs a plugin/ESP redirect."))
         self._log(self._t("自动裸体统一已启用：转换/构建/收集会自动生成并校验标准路径 + !UBE 路径的 UBE Necoco 裸体。",
                           "Automatic body unification is enabled: convert/build/collect generates and validates the UBE Necoco body at the standard path and !UBE path."))
         self._log(self._t(f"MO2: {self.cfg['mo2_dir']} | profile: {self.cfg['profile']} | 输出组: {self.cfg['group']}",
@@ -161,25 +161,35 @@ class App:
         return [
             self._t("CBBE / 3BA → Necoco（完整几何转换）", "CBBE / 3BA → Necoco (full geometry conversion)"),
             self._t("UBE 2.0 → Necoco（仅传递滑块）", "UBE 2.0 → Necoco (slider transfer only)"),
+            self._t("CBBE / 3BA → Necoco（UniBoob 束胸参考）", "CBBE / 3BA → Necoco (UniBoob binder reference)"),
+            self._t("UBE 2.0 → Necoco（UniBoob 束胸）", "UBE 2.0 → Necoco (UniBoob binder)"),
         ]
 
     def _source_label(self, code=None):
-        return self._source_labels()[0 if (code or self.source) == "cbbe" else 1]
+        code = code or self.source
+        return self._source_labels()[{"cbbe": 0, "ube": 1, "uniboob": 2, "ube_uniboob": 3}.get(code, 0)]
 
     def _source_from_label(self, label):
         labels = self._source_labels()
         try:
-            return "cbbe" if labels.index(label) == 0 else "ube"
+            return ("cbbe", "ube", "uniboob", "ube_uniboob")[labels.index(label)]
         except ValueError:
             return self.source
+
+    def _is_ube_source(self):
+        return self.source in ("ube", "ube_uniboob")
 
     def _scan_button_text(self):
         if self.source == "ube":
             return self._t("① 扫描 UBE 2.0 服装", "① Scan UBE 2.0 outfits")
+        if self.source == "ube_uniboob":
+            return self._t("① 扫描 UBE 2.0 服装（UniBoob）", "① Scan UBE 2.0 outfits (UniBoob)")
+        if self.source == "uniboob":
+            return self._t("① 扫描 CBBE/3BA 服装（UniBoob）", "① Scan CBBE/3BA outfits (UniBoob)")
         return self._t("① 扫描 CBBE/3BA 服装", "① Scan CBBE/3BA outfits")
 
     def _column_specs(self):
-        if self.source == "ube":
+        if self._is_ube_source():
             return [
                 ("base", self._t("UBE 服装 SliderSet", "UBE outfit SliderSet"), 390, "w"),
                 ("plugin", self._t("来源模组", "Source mod"), 300, "w"),
@@ -202,16 +212,69 @@ class App:
             self.tree.heading(c, text=title)
             self.tree.column(c, width=w, anchor=anchor, stretch=(c in ("base", "plugin")))
 
-    def _is_converted(self, it):
-        if self.source == "ube":
-            rec = self.manifest.get(it.key)
-            return isinstance(rec, dict) and not rec.get("superseded_by_unified_body")
+    def _record_converted(self, it, manifest, source):
+        if source in ("ube", "ube_uniboob"):
+            rec = manifest.get(it.key)
+            if not isinstance(rec, dict) or rec.get("superseded_by_unified_body"):
+                return False
+            return source != "ube_uniboob" or fb.item_mode(rec) == "uniboob"
+        rec = manifest.get(it["base"].lower())
+        if source == "uniboob":
+            return isinstance(rec, dict) and fb.item_mode(rec) == "uniboob"
         return it["base"].lower() in self.manifest or bool(it.get("_ours"))
+
+    def _is_converted(self, it):
+        return self._record_converted(it, self.manifest, self.source)
 
     def _is_pending(self, it):
         if self.source == "ube":
             return it.status != "ready" and not self._is_converted(it)
+        if self.source == "ube_uniboob":
+            # Chest reshape is still needed even if every Necoco slider is
+            # already present, so 'ready' is not skipped in this source.
+            return not self._is_converted(it)
+        if self.source == "uniboob":
+            return not self._is_converted(it)
         return it["base"].lower() not in self.manifest
+
+    def _ube_status_text(self, it):
+        conv = self._is_converted(it)
+        if conv:
+            if self.source == "ube_uniboob":
+                return self._t("已转换 (UniBoob)", "Converted (UniBoob)")
+            return self._t(*UBE_STATUS_LABELS["converted"])
+        if self.source == "ube_uniboob":
+            rec = self.manifest.get(it.key)
+            if isinstance(rec, dict) and not rec.get("superseded_by_unified_body"):
+                return self._t("已转换 (普通)", "Converted (standard)")
+            if it.status == "ready":
+                return self._t("已有完整滑块（束胸待转换）", "Complete (pending binder)")
+        return self._t(*UBE_STATUS_LABELS.get(it.status, (it.status, it.status)))
+
+    def _ube_scan_info(self, cfg, items, manifest_items, source, body_status=""):
+        mode = "uniboob" if source == "ube_uniboob" else "normal"
+        body_state = self._t(*BODY_STATE_LABELS[body_status]) if body_status in BODY_STATE_LABELS else (
+            body_status or self._t("未准备", "Not prepared"))
+        conv = [bool(self._record_converted(i, manifest_items, source)) for i in items]
+        n_conv = sum(conv)
+        n_ready = sum(1 for i, c in zip(items, conv) if not c and i.status == "ready")
+        n_partial = sum(1 for i, c in zip(items, conv)
+                        if not c and getattr(i, "orig_status", i.status) == "partial")
+        if mode == "uniboob":
+            n_pending = len(items) - n_conv
+            return self._t(
+                f"待转换 {n_pending}（部分 Necoco {n_partial}、原已完整 {n_ready}） | 已转换(UniBoob) {n_conv} | "
+                f"统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
+                f"Pending {n_pending} (partial Necoco {n_partial}, already complete {n_ready}) | "
+                f"Converted (UniBoob) {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
+            )
+        n_pending = len(items) - n_conv - n_ready
+        return self._t(
+            f"待转换 {n_pending}（其中部分 Necoco {n_partial}） | 已完整 {n_ready} | 已转换 {n_conv} | "
+            f"统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
+            f"Pending {n_pending} (partial Necoco {n_partial}) | Complete {n_ready} | Converted {n_conv} | "
+            f"Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
+        )
 
     def _on_tk_error(self, exc, val, tb):
         text = "".join(traceback.format_exception(exc, val, tb))
@@ -224,8 +287,8 @@ class App:
 
     def _build_ui(self):
         self.root.title(self._t(
-            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UBE 2.0 → Necoco",
-            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UBE 2.0 → Necoco",
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UniBoob / UBE 2.0 → Necoco",
+            f"Necoco Tailor Full {nt.VERSION} — CBBE/3BA / UniBoob / UBE 2.0 → Necoco",
         ))
         top = ttk.Frame(self.root, padding=(10, 8, 10, 4)); top.pack(fill="x")
         ttk.Label(top, text=self._t("MO2 目录:", "MO2 folder:")).grid(row=0, column=0, sticky="w")
@@ -250,12 +313,12 @@ class App:
         ttk.Label(top, text=self._t("转换来源:", "Input source:")).grid(row=2, column=0, sticky="w", pady=(6, 0))
         self.source_var = tk.StringVar(value=self._source_label())
         self.source_box = ttk.Combobox(top, textvariable=self.source_var, values=self._source_labels(),
-                                      width=38, state="readonly")
+                                       width=48, state="readonly")
         self.source_box.grid(row=2, column=1, sticky="w", padx=4, pady=(6, 0))
         self.source_box.bind("<<ComboboxSelected>>", self._on_source_change)
         ttk.Label(top, text=self._t(
-            "CBBE/3BA：完整几何转换 · UBE 2.0：仅补全缺失滑块",
-            "CBBE/3BA: full geometry conversion · UBE 2.0: slider transfer only"),
+            "CBBE/3BA：完整几何转换 · UniBoob：束胸参考 · UBE 2.0：补全滑块，可选 UniBoob 束胸",
+            "CBBE/3BA: full geometry · UniBoob: binder reference · UBE 2.0: slider transfer, optionally with UniBoob binder"),
             foreground="#777").grid(row=2, column=2, columnspan=5, sticky="w", padx=6, pady=(6, 0))
         top.columnconfigure(1, weight=1)
 
@@ -266,7 +329,10 @@ class App:
         ent.bind("<Return>", lambda e: self._apply_filter())
         ttk.Button(bar, text=self._t("应用", "Apply"), command=self._apply_filter).pack(side="left", padx=2)
         self.only_cbbe = tk.BooleanVar(value=True)
-        self.only_ube_pending = tk.BooleanVar(value=True)
+        # Default off: all scanned items are visible so the big convert button
+        # can redo already-converted outfits too.  Users who only want pending
+        # items can tick the filter or use "Select pending only".
+        self.only_ube_pending = tk.BooleanVar(value=False)
         self.only_cbbe_chk = ttk.Checkbutton(
             bar, text=self._t("只看已有 CBBE/3BA BodySlide 项目", "Only show outfits with an existing CBBE/3BA BodySlide project"),
             variable=self.only_cbbe, command=self._apply_filter)
@@ -277,10 +343,14 @@ class App:
         self.btn_select_all.pack(side="left", padx=(10, 2))
         ttk.Button(bar, text=self._t("只选待处理", "Select pending only"), command=self._select_pending).pack(side="left", padx=2)
         ttk.Button(bar, text=self._t("清除", "Clear"), command=lambda: self.tree.selection_remove(self.tree.selection())).pack(side="left", padx=2)
-        if self.source == "ube":
+        if self._is_ube_source():
             self.only_ube_pending_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
         else:
             self.only_cbbe_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
+        self.workers_var = tk.StringVar(value=str(self.cfg.get("convert_workers") or 1))
+        self.workers_box = ttk.Spinbox(bar, from_=1, to=8, width=4, textvariable=self.workers_var)
+        self.workers_box.pack(side="right", padx=(2, 10))
+        ttk.Label(bar, text=self._t("并行进程（仅 CBBE/3BA）:", "Parallel processes (CBBE/3BA only):")).pack(side="right", padx=(10, 2))
         self.count_var = tk.StringVar(value=""); ttk.Label(bar, textvariable=self.count_var, foreground="#555").pack(side="right")
 
         mid = ttk.Frame(self.root, padding=(10, 4, 10, 4)); mid.pack(fill="both", expand=True)
@@ -297,7 +367,7 @@ class App:
         act = ttk.Frame(self.root, padding=(10, 4, 10, 4)); act.pack(fill="x")
         self.btn_scan = ttk.Button(act, text=self._scan_button_text(), command=self._scan)
         self.btn_scan.pack(side="left", padx=3)
-        self.btn_all = ttk.Button(act, text=self._t("⚡ 一键转换筛选下全部待处理", "⚡ Convert all pending in current filter"), command=lambda: self._convert(False))
+        self.btn_all = ttk.Button(act, text=self._t("⚡ 全部转换（默认重转已有项目）", "⚡ Convert all (re-convert existing by default)"), command=lambda: self._convert(False))
         self.btn_all.pack(side="left", padx=3)
         self.btn_sel = ttk.Button(act, text=self._t("转换选中", "Convert selected"), command=lambda: self._convert(True)); self.btn_sel.pack(side="left", padx=3)
         self.btn_build = ttk.Button(act, text=self._t("② 自动构建 (需从 MO2 启动)", "② Auto Build (launch from MO2)"), command=self._build); self.btn_build.pack(side="left", padx=(16, 3))
@@ -366,7 +436,7 @@ class App:
         self.source = new
         self._configure_tree()
         self.btn_scan.configure(text=self._scan_button_text())
-        if new == "ube":
+        if new in ("ube", "ube_uniboob"):
             self.only_cbbe_chk.pack_forget()
             self.only_ube_pending_chk.pack(side="left", padx=(10, 2), before=self.btn_select_all)
         else:
@@ -414,6 +484,10 @@ class App:
         c["profile"] = self.profile_var.get().strip() or c.get("profile", "")
         c["output_mod"] = self.out_var.get().strip() or c.get("output_mod", "Necoco Tailor Full Output")
         c["language"] = self.lang
+        try:
+            c["convert_workers"] = max(1, min(8, int(self.workers_var.get())))
+        except (ValueError, tk.TclError):
+            c["convert_workers"] = max(1, int(self.cfg.get("convert_workers") or 1))
         return c
 
     def _save_cfg(self):
@@ -433,6 +507,10 @@ class App:
             pass
         try:
             self.source_box.configure(state=("disabled" if busy else "readonly"))
+        except Exception:
+            pass
+        try:
+            self.workers_box.configure(state=("disabled" if busy else "normal"))
         except Exception:
             pass
 
@@ -466,20 +544,13 @@ class App:
             if p.get("manifest") is not None:
                 self.manifest = p["manifest"]
                 self._apply_filter()
-                if self.source == "ube":
+                if self._is_ube_source():
                     try:
-                        bu = nt.load_manifest(nt.output_mod_dir(self._ui_cfg())).get("body_unify") or {}
-                        st = bu.get("status", "")
-                        body_state = self._t(*BODY_STATE_LABELS[st]) if st in BODY_STATE_LABELS else (st or self._t("未准备", "Not prepared"))
-                        n_conv = sum(1 for it in self.items if self._is_converted(it))
-                        n_ready = sum(1 for it in self.items if it.status == "ready")
-                        n_partial = sum(1 for it in self.items if getattr(it, "orig_status", it.status) == "partial"
-                                        and not self._is_converted(it))
-                        n_pending = len(self.items) - n_conv - n_ready
-                        self.scan_info["ube"] = self._t(
-                            f"待转换 {n_pending}（其中部分 Necoco {n_partial}） | 已完整 {n_ready} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(self._ui_cfg())).name}",
-                            f"Pending {n_pending} (partial Necoco {n_partial}) | Complete {n_ready} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(self._ui_cfg())).name}",
-                        )
+                        cfg_now = self._ui_cfg()
+                        full = nt.load_manifest(nt.output_mod_dir(cfg_now))
+                        st = (full.get("body_unify") or {}).get("status", "")
+                        self.scan_info[self.source] = self._ube_scan_info(
+                            cfg_now, self.items, full.get("items") or {}, self.source, st)
                     except Exception:
                         pass
             self._log(self._t(f"转换完成：{ok} 成功，{len(failed)} 失败。", f"Conversion complete: {ok} succeeded, {len(failed)} failed.")
@@ -549,19 +620,11 @@ class App:
         source = self.source
         def work():
             cfg = dict(self.task_cfg)
-            if source == "ube":
-                items, manifest = ub.scan(cfg)
-                bu = nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}
-                status = bu.get("status", "")
-                body_state = self._t(*BODY_STATE_LABELS[status]) if status in BODY_STATE_LABELS else (status or self._t("未准备", "Not prepared"))
-                n_conv = sum(1 for i in items if i.status == "converted")
-                n_ready = sum(1 for i in items if i.status == "ready")
-                n_partial = sum(1 for i in items if i.status == "partial")
-                n_pending = len(items) - n_conv - n_ready
-                info = self._t(
-                    f"待转换 {n_pending}（其中部分 Necoco {n_partial}） | 已完整 {n_ready} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
-                    f"Pending {n_pending} (partial Necoco {n_partial}) | Complete {n_ready} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
-                )
+            if source in ("ube", "ube_uniboob"):
+                ube_mode = "uniboob" if source == "ube_uniboob" else "normal"
+                items, manifest = ub.scan(cfg, field_mode=ube_mode)
+                status = (manifest.get("body_unify") or {}).get("status", "")
+                info = self._ube_scan_info(cfg, items, manifest.get("items") or {}, source, status)
                 return {"source": source, "items": items, "manifest": manifest.get("items") or {}, "info": info}
             fb.configure(cfg)
             items = fb.scan_cbbe()
@@ -569,12 +632,17 @@ class App:
             bu = nt.load_manifest(nt.output_mod_dir(cfg)).get("body_unify") or {}
             status = bu.get("status", "")
             body_state = self._t(*BODY_STATE_LABELS[status]) if status in BODY_STATE_LABELS else (status or self._t("未准备", "Not prepared"))
-            n_pending = sum(1 for i in items if i['base'].lower() not in manifest and i.get('state') == 'pending')
+            mode = "uniboob" if source == "uniboob" else "normal"
+            def _conv_in_mode(it):
+                rec = manifest.get(it["base"].lower())
+                return bool(rec) and (mode != "uniboob" or fb.item_mode(rec) == "uniboob")
+            n_pending = sum(1 for i in items if not _conv_in_mode(i) and i.get('state') == 'pending')
             n_cbbe = sum(1 for i in items if i.get('cbbe') == 'mod')
-            n_conv = sum(1 for i in items if i['base'].lower() in manifest)
+            n_conv = sum(1 for i in items if _conv_in_mode(i))
+            conv_label = self._t("已转换(UniBoob)", "Converted (UniBoob)") if source == "uniboob" else self._t("已转换", "Converted")
             info = self._t(
-                f"待转换 {n_pending} | 已有 CBBE/3BA 项目 {n_cbbe} | 已转换 {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
-                f"Pending {n_pending} | With CBBE/3BA projects {n_cbbe} | Converted {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
+                f"待转换 {n_pending} | 已有 CBBE/3BA 项目 {n_cbbe} | {conv_label} {n_conv} | 统一裸体: {body_state} | 输出: {Path(nt.output_mod_dir(cfg)).name}",
+                f"Pending {n_pending} | With CBBE/3BA projects {n_cbbe} | {conv_label} {n_conv} | Unified body: {body_state} | Output: {Path(nt.output_mod_dir(cfg)).name}",
             )
             return {"source": source, "items": items, "manifest": manifest, "info": info}
         self._start(work, "scan")
@@ -583,7 +651,7 @@ class App:
         q = self.filter_var.get().strip().lower()
         out = []
         for it in self.items:
-            if self.source == "ube":
+            if self._is_ube_source():
                 if self.only_ube_pending.get() and not self._is_pending(it):
                     continue
                 if q and q not in it.set_name.lower() and q not in it.mod.lower() \
@@ -596,23 +664,32 @@ class App:
         self.filtered = out
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.filtered):
-            if self.source == "ube":
+            if self._is_ube_source():
                 conv = self._is_converted(it)
                 st = "converted" if conv else it.status
                 kind_code = getattr(it, "orig_status", it.status if it.status != "converted" else "ube-only")
                 kind = self._t(*UBE_KIND_LABELS.get(kind_code, (kind_code, kind_code)))
-                status = self._t(*UBE_STATUS_LABELS.get(st, (st, st)))
+                status = self._ube_status_text(it)
                 self.tree.insert("", "end", iid=str(i), values=(
                     it.set_name, it.mod, it.n_sliders, it.missing, kind, status))
             else:
-                conv = it["base"].lower() in self.manifest or it.get("_ours")
+                rec = self.manifest.get(it["base"].lower())
+                conv = self._is_converted(it) if self.source == "uniboob" else (rec is not None or bool(it.get("_ours")))
                 state = it.get("state", "")
-                status = self._t("已转换", "Converted") if conv else self._t(*STATUS_LABELS.get(state, (state, state)))
+                if self.source == "uniboob":
+                    if conv:
+                        status = self._t("已转换 (UniBoob)", "Converted (UniBoob)")
+                    elif rec is not None or it.get("_ours"):
+                        status = self._t("已转换 (普通)", "Converted (standard)")
+                    else:
+                        status = self._t(*STATUS_LABELS.get(state, (state, state)))
+                else:
+                    status = self._t("已转换", "Converted") if conv else self._t(*STATUS_LABELS.get(state, (state, state)))
                 cbbe = self._t(*CBBE_LABELS.get(it.get("cbbe", ""), (it.get("cbbe", ""), it.get("cbbe", ""))))
                 self.tree.insert("", "end", iid=str(i), values=(it["base"], it.get("plugin", ""), it.get("kind", ""),
                                                                  ",".join(map(str, it.get("slots") or [])), cbbe, status))
         n_conv = sum(1 for it in self.items if self._is_converted(it))
-        if self.source == "ube":
+        if self._is_ube_source():
             self.count_var.set(self._t(
                 f"显示 {len(self.filtered)} / 共 {len(self.items)} | 已转换 {n_conv}",
                 f"Showing {len(self.filtered)} / {len(self.items)} | Converted {n_conv}",
@@ -635,9 +712,8 @@ class App:
         s = self._selected()
         if s:
             it = s[0]
-            if self.source == "ube":
-                st = "converted" if self._is_converted(it) else it.status
-                status = self._t(*UBE_STATUS_LABELS.get(st, (st, st)))
+            if self._is_ube_source():
+                status = self._ube_status_text(it)
                 messagebox.showinfo(it.set_name, self._t(
                     f"SliderSet: {it.set_name}\n来源模组: {it.mod}\n原滑块: {it.n_sliders}\n缺 Necoco 滑块: {it.missing}\n"
                     f"状态: {status}\n输出: {it.output_path}\\{it.output_file}\nOSP: {it.osp_path}",
@@ -661,13 +737,17 @@ class App:
             if self.source == "ube":
                 todo = [it for it in todo if it.status != "ready"]
             else:
-                todo = [it for it in todo if self._is_pending(it)]
+                todo = list(todo)
             if not todo:
-                messagebox.showinfo("Necoco Tailor Full", self._t("请先选择待转换的服装。", "Please select outfits to convert first.")); return
+                messagebox.showinfo("Necoco Tailor Full", self._t("请先选择可转换的服装。", "Please select outfits to convert first.")); return
         else:
-            todo = [it for it in self.filtered if self._is_pending(it)]
+            # Default redo: include already-converted items too.  For plain UBE
+            # input, "ready" items have nothing to supplement and stay skipped.
+            todo = list(self.filtered)
+            if self.source == "ube":
+                todo = [it for it in todo if it.status != "ready"]
             if not todo:
-                messagebox.showinfo("Necoco Tailor Full", self._t("当前筛选下没有待转换项。", "There are no pending items in the current filter.")); return
+                messagebox.showinfo("Necoco Tailor Full", self._t("当前筛选下没有可转换项。", "There are no convertible items in the current filter.")); return
         if self.source == "ube":
             redo_sel = any(self._is_converted(it) for it in todo)
             confirm_text = self._t(
@@ -677,24 +757,57 @@ class App:
                 f"Complete {len(todo)} UBE 2.0 outfit SliderSet(s) with the missing Necoco sliders.\n"
                 + ("Selected items include already converted projects; they will be re-converted and their project files overwritten.\n" if redo_sel else "")
                 + "Slider transfer only adds the missing Necoco sliders; it does not rebuild geometry, weights or plugins (single-threaded, about 1–3 seconds per item).\nContinue?")
+        elif self.source == "ube_uniboob":
+            ref_name = self._ui_cfg().get("uniboob_ref") or fb.UNIBOOB_REF_DEFAULT
+            redo_sel = any(self._is_converted(it) for it in todo)
+            has_existing = any(self.manifest.get(it.key) for it in todo)
+            confirm_text = self._t(
+                f"将把 {len(todo)} 个 UBE 2.0 服装按 UniBoob 束胸参考（{ref_name}）转换。\n"
+                "胸部会按束胸参考重塑成跨胸桥接；原有 UBE 滑块数据保留，并补全缺失的 Necoco 滑块。\n"
+                "只重塑胸口附近、能贴合束胸参考的布料；鞋、手套、敞开胸口或没有胸部布料的项目会失败。\n"
+                + ("已有转换记录（普通或 UniBoob）的同名项目会被覆盖。\n" if (redo_sel or has_existing) else "")
+                + "顺序单线程，每项约 2–8 秒。建议先用 1–2 件覆盖胸口的上衣/连衣裙测试。\n继续？",
+                f"Convert {len(todo)} UBE 2.0 outfit(s) with the UniBoob binder reference ({ref_name}).\n"
+                "The chest is reshaped to bridge across the cleavage; the original UBE slider data is kept and missing Necoco sliders are added.\n"
+                "Only chest fabric that fits the binder reference is reshaped; shoes, gloves, open-front and non-chest items will fail.\n"
+                + ("Existing conversion records (standard or UniBoob) will be overwritten with the same project names.\n" if (redo_sel or has_existing) else "")
+                + "Single-threaded, about 2–8 seconds per item. Test with 1–2 chest-covering tops/dresses first.\nContinue?")
+        elif self.source == "uniboob":
+            ref_name = self._ui_cfg().get("uniboob_ref") or fb.UNIBOOB_REF_DEFAULT
+            redo_sel = any(self._is_converted(it) or it["base"].lower() in self.manifest for it in todo)
+            confirm_text = self._t(
+                f"将把 {len(todo)} 个 CBBE/3BA 服装按 UniBoob 束胸参考（{ref_name}）转换为 Necoco 项目。\n"
+                "胸部会按束胸参考重塑成跨胸桥接；其余仍使用 Necoco 滑块、权重和抗穿模。\n"
+                + ("选中的项目已有转换记录，将重新转换并覆盖同名项目文件。\n" if redo_sel else "")
+                + "顺序单线程，每项约 5–15 秒。建议先用 1–2 件全包裹上衣测试。\n继续？",
+                f"Convert {len(todo)} CBBE/3BA outfit(s) to Necoco projects with the UniBoob binder reference ({ref_name}).\n"
+                "The chest is refitted to the binder reference (a bridge across the cleavage); Necoco sliders, weights and anti-clip are still used.\n"
+                + ("Selected items have existing conversion records; they will be re-converted and their project files overwritten.\n" if redo_sel else "")
+                + "Single-threaded, about 5–15 seconds per item. Test with 1–2 full-coverage tops first.\nContinue?")
         else:
+            redo_sel = any(self._is_converted(it) for it in todo)
             confirm_text = self._t(
                 f"将把 {len(todo)} 个服装/部件直接转换为完整 Necoco 项目。\n"
-                "这会在后台运行 UBE Tailor 转换引擎（顺序单线程，每项约 5–15 秒）。\n继续？",
+                + ("选中的项目已有转换记录，将重新转换并覆盖同名项目文件。\n" if redo_sel else "")
+                + "这会在后台运行 UBE Tailor 转换引擎（按 convert_workers 设置的进程数运行，每项约 5–15 秒）。\n继续？",
                 f"Convert {len(todo)} outfit(s)/part(s) directly to complete Necoco projects.\n"
-                "The UBE Tailor conversion engine runs in the background (single-threaded, about 5–15 seconds per item).\nContinue?")
+                + ("Selected items have existing conversion records; they will be re-converted and their project files overwritten.\n" if redo_sel else "")
+                + "The UBE Tailor conversion engine runs in the background (processes set by convert_workers, about 5–15 seconds per item).\nContinue?")
         if not messagebox.askokcancel(self._t("确认转换", "Confirm conversion"), confirm_text):
             return
         self._save_cfg()
-        if self.source == "ube":
+        if self._is_ube_source():
             todo_copy = list(todo)
+            ube_mode = "uniboob" if self.source == "ube_uniboob" else "normal"
+            source_code = self.source
             def work_ube():
                 cfg = dict(self.task_cfg)
                 def progress(i, total, it, setname, err):
                     self.q.put(("progress", (i, total, self._t(f"转换 {i}/{total}: {it.set_name}",
                                                                f"Converting {i}/{total}: {it.set_name}"))))
                     if err: self.q.put(("log", f"   !! {it.set_name}: {err}"))
-                made, failed = ub.convert_items(cfg, todo_copy, progress=progress, redo=redo_sel)
+                made, failed = ub.convert_items(cfg, todo_copy, progress=progress, redo=redo_sel,
+                                                field_mode=ube_mode)
                 body_note = ""
                 if cfg.get("unify_body", True):
                     try:
@@ -710,11 +823,12 @@ class App:
                 self.q.put(("progress", (len(todo_copy), len(todo_copy), self._t("转换完成", "Conversion complete"))))
                 manifest = nt.load_manifest(nt.output_mod_dir(cfg)).get("items") or {}
                 return {"ok": made, "failed": failed, "enable_note": note, "body_note": body_note,
-                        "manifest": manifest, "source": "ube"}
+                        "manifest": manifest, "source": source_code}
             self._start(work_ube, "convert")
             return
         by_base = {it["base"].lower(): it for it in todo}
         bases = [it["base"] for it in todo]
+        field_mode = "uniboob" if self.source == "uniboob" else "normal"
         def work():
             cfg = dict(self.task_cfg)
             def progress(i, total, base, setname, err, lines):
@@ -724,7 +838,8 @@ class App:
                 for l in (lines or [])[-3:]:
                     if l.startswith("   ") or l.startswith("=="): self.q.put(("log", "   " + l.strip()[:260]))
                 if err: self.q.put(("log", f"   !! {base}: {err}"))
-            made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress)
+            made, failed, mapping = fb.convert_bases(cfg, bases, by_base, progress=progress, field_mode=field_mode,
+                                                     workers=max(1, int(cfg.get("convert_workers") or 1)))
             body_note = ""
             if cfg.get("unify_body", True):
                 try:
@@ -740,7 +855,7 @@ class App:
             self.q.put(("progress", (len(bases), len(bases), self._t("转换完成", "Conversion complete"))))
             manifest = nt.load_manifest(nt.output_mod_dir(cfg)).get("items") or {}
             return {"ok": len(made), "failed": failed, "enable_note": note, "body_note": body_note,
-                    "manifest": manifest, "source": "cbbe"}
+                    "manifest": manifest, "source": "uniboob" if field_mode == "uniboob" else "cbbe"}
         self._start(work, "convert")
 
     def _build(self):

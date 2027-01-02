@@ -7,7 +7,7 @@ here (wrapped by ube_bridge). This module owns the output-mod manifest,
 BodySlide group build/collection, MO2 priority handling, and (since 0.2.0)
 automatic generation and collection of the unified UBE Necoco naked body.
 
-Version 0.3.0 - 2026-12-29
+Version 0.6.2 - 2027-01-01
 """
 from __future__ import annotations
 
@@ -34,10 +34,42 @@ import numpy as np
 from i18n import choose as _choose, normalize_lang
 
 
-# 0.3.0: adds the UBE 2.0 -> Necoco transfer path (former Necoco Tailor 0.1.0).
+# 0.4.0: adds the CBBE/3BA -> Necoco UniBoob (束胸) reference conversion mode.
+# 0.5.0: adds UBE 2.0 -> Necoco UniBoob chest reshape (ube_uniboob.py); the
+#        normal UBE slider-transfer path stays byte-identical for the NIF.
+# 0.5.1: CBBE UniBoob now blends only the front chest toward the UniBoob target
+#        (back/belly/body stay on normal Necoco), and CBBE conversions detect a
+#        previously built UBE/Necoco mesh and fall back to the clean project source.
+# 0.5.2: +Y is the bust side.  UniBoob front-chest blending and slider overrides
+#        now actually flatten/keep flat the front bust under large presets;
+#        added BaseShapes are binder-shaped too and old UniBoob records are
+#        treated as pending for reconversion.
+# 0.5.3: the body reference stays exactly on the ordinary Necoco body; only the
+#        garment gets a gentler centre bridge.
+# 0.5.4: remove inward X bridging that made the two centre garment panels cross
+#        and fold under extreme presets; keep only the forward Y centre bridge.
+# 0.5.5: body geometry/OSD stay unchanged; the garment uses the full 0.5.2
+#        UniBoob binder plus a forward-only centre smoothing bridge, and
+#        covered BaseShape chest vertices are hidden at build time.
+# 0.6.0: the generated garment project stores the normal fit as its base and
+#        exposes runtime sliders "Necoco UniBoob" (0-100, default 100 =
+#        full 5.2 binder) and "Necoco UniBoob Smooth" (0-100, default 60).
+# 0.6.1: covered BaseShape chest vertices are no longer statically zapped and
+#        the body is never reshaped or hidden by UniBoob; the body keeps its
+#        original chest at every slider value.
+# 0.6.2: the garment's binder base is the Necoco UniBoob slider (0 = ordinary fit,
+#        100 = 5.2 binder); the outer bust follows the body's chest growth while the
+#        front centre is lifted by it, so the binder stays flat and covers the bust;
+#        the three garment sliders default to 0 (no preset values); and the UniBoob
+#        body is never statically removed, so no body part goes missing (where the
+#        body pokes through it stays visible).
 # The unified-body fingerprint keeps the 0.2.0 format tag so upgrading the tool
 # does not invalidate an already prepared/built unified body.
-VERSION = "0.3.0"
+VERSION = "0.6.2"
+# Bumped whenever a UniBoob conversion changes what the generated project
+# contains.  Older UniBoob records are then treated as pending so they are
+# reconverted instead of silently keeping the old geometry/slider data.
+UNIBOOB_VERSION = 8
 TOOL_DIR = Path(__file__).resolve().parent
 LOG = print
 LANGUAGE = "zh"
@@ -80,7 +112,9 @@ DEFAULT_CONFIG = {
     "body_mod": "Necoco Body for UBE 2.0 - Standalone Repack - Regular UBE Outfits, Gloves and Shoes Fit",
     "body_osp": "UBE SE 2.0 - Necoco Body.osp",
     "body_set": "UBE SE 2.0 - Necoco Body",
+    "uniboob_ref": "UBE 2.0 Uni_everything",
     "unify_body": True,
+    "convert_workers": 1,
     "body_fallback_mod": "UBE 2.0 1",
     "body_fallback_to_native": True,
     "body_group": "Necoco Unified Body",
@@ -935,9 +969,18 @@ def _append_slider_element(set_el: ET.Element, ts: TargetSlider, data_entries: l
 
 def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
                  out_mod_dir: Path, shape_index: dict[tuple[str, str], Path],
-                 redo: bool = False, log=log) -> dict:
-    """Convert one SliderSet into a new full-Necoco project in the output mod."""
+                 redo: bool = False, field_mode: str = "normal", log=log) -> dict:
+    """Convert one SliderSet into a new full-Necoco project in the output mod.
+
+    field_mode="uniboob" additionally reshapes the chest of a UBE 2.0 outfit
+    against the UniBoob reference; the original UBE sliders stay in place and
+    missing Necoco sliders are still transferred.  "normal" keeps the original
+    slider-transfer-only behaviour (source NIF copied byte-for-byte).
+    """
     t0 = time.time()
+    mode = (field_mode or "normal").lower()
+    if mode not in ("normal", "uniboob"):
+        raise ValueError(f"unknown field mode: {field_mode!r}")
     group = cfg.get("group", GROUP_MAIN)
     base_folder = safe_name(NEW_PREFIX + item.set_name)
     # keep folder names reasonably short for Windows paths
@@ -951,6 +994,10 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     src_nif = item_source_nif(item, shape_index)
     if src_nif is None:
         raise FileNotFoundError(f"source NIF not found: {item.folder}\\{item.source_file}")
+    bs_dir = out_mod_dir / "CalienteTools/BodySlide"
+    shape_root = bs_dir / "ShapeData"
+    shape_out = _safe_child_path(shape_root, item.folder, "DataFolder")
+    nif_out = _safe_child_path(shape_out, item.source_file, "SourceFile")
 
     osp_root = ET.parse(item.osp_path).getroot()
     src_set = None
@@ -970,8 +1017,12 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
 
     # read outfit shape vertices
     nif_shapes = nif_shape_verts(src_nif)
-    shape_targets = [(s.get("target") or s.text or "").strip() for s in set_el.findall("Shape")]
-    shape_targets = [s for s in shape_targets if s]
+    shape_meta: list[tuple[str, str]] = []
+    for sh in set_el.findall("Shape"):
+        sn = (sh.get("target") or sh.text or "").strip()
+        if sn:
+            shape_meta.append((sn, (sh.get("DataFolder") or "").strip()))
+    shape_targets = [sn for sn, _df in shape_meta]
     work_shapes: list[tuple[str, np.ndarray]] = []
     for sn in shape_targets:
         if sn in nif_shapes:
@@ -983,9 +1034,29 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     if not work_shapes:
         raise ValueError("no outfit shapes could be read from the source NIF")
 
+    geometry_info = None
+    if mode == "uniboob":
+        # Shapes with an OSP DataFolder come from another BodySlide project (for
+        # UBE outfits usually BaseShape = UBE release body); those are not part
+        # of the copied outfit mesh.  Every real shape of this outfit is fair game.
+        allowed = list(dict.fromkeys(sn for sn, df in shape_meta if not df))
+        from ube_uniboob import reshape_nif
+        geometry_info = reshape_nif(src_nif, nif_out, cfg, allowed, log=log)
+        patched = nif_shape_verts(nif_out)
+        refreshed: list[tuple[str, np.ndarray]] = []
+        for sn, _sv in work_shapes:
+            if sn in patched:
+                refreshed.append((sn, patched[sn].astype(np.float64)))
+            else:
+                log("   " + _L(
+                    f"[warn] 束胸后的 NIF 中缺少形状 {sn!r}",
+                    f"[warn] shape {sn!r} missing in the reshaped NIF"))
+        if refreshed:
+            work_shapes = refreshed
+
     existing = {sl.get("name", "") for sl in set_el.findall("Slider")}
     target_to_add = [body.sliders[n] for n in body.names if n not in existing]
-    if not target_to_add:
+    if not target_to_add and mode != "uniboob":
         raise ValueError("this set already has every target Necoco slider")
 
     cutoff = float(cfg.get("match_cutoff", 6.0))
@@ -994,50 +1065,56 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     osd_entries: list[tuple[str, np.ndarray, np.ndarray]] = []
     data_by_slider: dict[str, list[tuple[str, str]]] = {ts.name: [] for ts in target_to_add}
     shape_stats: list[dict] = []
-    for si, (sn, sv) in enumerate(work_shapes):
-        ns = len(sv)
-        if ns > 65535:
-            log("   " + _L(
-                f"[warn] 形状 {sn!r} 有 {ns} 个顶点（超过 65535），OSD 无法保存其位移，已跳过",
-                f"[warn] shape {sn!r} has {ns} vertices (>65535); OSD cannot store its deltas - skipped"))
-            continue
-        exact = (sn == body.shape_name and ns == body.n)
-        if exact:
-            dist = np.zeros(ns, dtype=np.float64)
-            I = None
-            w = None
-        else:
-            d, I = knn(body.verts, sv, k=k)
-            d0 = d[:, 0]
-            dist = d0
-            w = 1.0 / (d ** 2 + 1e-4)
-            w /= w.sum(1, keepdims=True)
-        near = np.ones(ns, dtype=bool) if exact else (dist <= cutoff)
-        if not near.any():
-            shape_stats.append({"shape": sn, "verts": ns, "moved": 0, "note": "far from body (>cutoff)"})
-            continue
-        moved_count = 0
-        for ti, ts in enumerate(target_to_add):
-            if exact:
-                diff = ts.delta.astype(np.float64)
-            else:
-                # weighted average of the body's per-vertex deltas
-                dw = ts.delta[I].astype(np.float64)  # (ns,k,3)
-                diff = (dw * w[..., None]).sum(1)
-                diff[~near] = 0.0
-            mag = np.abs(diff).max(1)
-            keep = np.nonzero((mag > 1e-4) & near)[0]
-            if len(keep) == 0:
+    if target_to_add:
+        for si, (sn, sv) in enumerate(work_shapes):
+            ns = len(sv)
+            if ns > 65535:
+                log("   " + _L(
+                    f"[warn] 形状 {sn!r} 有 {ns} 个顶点（超过 65535），OSD 无法保存其位移，已跳过",
+                    f"[warn] shape {sn!r} has {ns} vertices (>65535); OSD cannot store its deltas - skipped"))
                 continue
-            entry_name = f"NT{si:02d}_{ti:03d}"
-            idx = keep.astype(np.uint16)
-            vals = diff[keep].astype(np.float32)
-            osd_entries.append((entry_name, idx, vals))
-            data_by_slider[ts.name].append((entry_name, sn))
-            moved_count += len(keep)
-        shape_stats.append({"shape": sn, "verts": ns, "moved": moved_count, "exact": exact})
+            exact = (sn == body.shape_name and ns == body.n)
+            if exact:
+                dist = np.zeros(ns, dtype=np.float64)
+                I = None
+                w = None
+            else:
+                d, I = knn(body.verts, sv, k=k)
+                d0 = d[:, 0]
+                dist = d0
+                w = 1.0 / (d ** 2 + 1e-4)
+                w /= w.sum(1, keepdims=True)
+            near = np.ones(ns, dtype=bool) if exact else (dist <= cutoff)
+            if not near.any():
+                shape_stats.append({"shape": sn, "verts": ns, "moved": 0, "note": "far from body (>cutoff)"})
+                continue
+            moved_count = 0
+            for ti, ts in enumerate(target_to_add):
+                if exact:
+                    diff = ts.delta.astype(np.float64)
+                else:
+                    # weighted average of the body's per-vertex deltas
+                    dw = ts.delta[I].astype(np.float64)  # (ns,k,3)
+                    diff = (dw * w[..., None]).sum(1)
+                    diff[~near] = 0.0
+                mag = np.abs(diff).max(1)
+                keep = np.nonzero((mag > 1e-4) & near)[0]
+                if len(keep) == 0:
+                    continue
+                entry_name = f"NT{si:02d}_{ti:03d}"
+                idx = keep.astype(np.uint16)
+                vals = diff[keep].astype(np.float32)
+                osd_entries.append((entry_name, idx, vals))
+                data_by_slider[ts.name].append((entry_name, sn))
+                moved_count += len(keep)
+            shape_stats.append({"shape": sn, "verts": ns, "moved": moved_count, "exact": exact})
+    else:
+        # UBE UniBoob on a set that already has every Necoco slider: geometry only.
+        for sn, sv in work_shapes:
+            shape_stats.append({"shape": sn, "verts": len(sv), "moved": 0,
+                                "note": "no missing Necoco sliders"})
 
-    if not osd_entries:
+    if not osd_entries and not (mode == "uniboob" and geometry_info):
         raise ValueError("no target slider has any effect on this outfit (all shapes far from the body)")
 
     # append new sliders to the copied SliderSet
@@ -1057,18 +1134,18 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
         added_names.append(ts.name)
 
     # write output project files
-    bs_dir = out_mod_dir / "CalienteTools/BodySlide"
-    shape_root = bs_dir / "ShapeData"
-    shape_out = _safe_child_path(shape_root, item.folder, "DataFolder")
     shape_out.mkdir(parents=True, exist_ok=True)
     (bs_dir / "SliderSets").mkdir(parents=True, exist_ok=True)
-    # copy the source NIF (once, same filename); output mod overrides/merges with the original
-    nif_out = _safe_child_path(shape_out, item.source_file, "SourceFile")
     nif_out.parent.mkdir(parents=True, exist_ok=True)
-    if not nif_out.exists() or nif_out.read_bytes() != src_nif.read_bytes():
-        shutil.copy2(src_nif, nif_out)
+    if mode != "uniboob":
+        # copy the source NIF (once, same filename); output mod overrides/merges with the original
+        if not nif_out.exists() or nif_out.read_bytes() != src_nif.read_bytes():
+            shutil.copy2(src_nif, nif_out)
+    # uniboob already wrote the chest-reshaped NIF to nif_out
     osd_out = shape_out / osd_name
-    write_osd(osd_out, osd_entries)
+    osd_written = bool(osd_entries)
+    if osd_written:
+        write_osd(osd_out, osd_entries)
     ET.indent(new_root, space="    ")
     tree = ET.ElementTree(new_root)
     tree.write(existing_osp, encoding="utf-8", xml_declaration=True)
@@ -1082,15 +1159,16 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
     rec = {
         "version": VERSION,
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "source": "UBE -> Necoco",
+        "source": "UBE -> Necoco (UniBoob)" if mode == "uniboob" else "UBE -> Necoco",
         "mode": "ube",
+        "conversion_mode": "uniboob" if mode == "uniboob" else "normal",
         "key": item.key,
         "mod": item.mod,
         "source_osp": item.osp_path,
         "source_set": item.set_name,
         "new_set": new_set,
         "new_osp": str(existing_osp.relative_to(out_mod_dir)),
-        "new_osd": str(osd_out.relative_to(out_mod_dir)),
+        "new_osd": str(osd_out.relative_to(out_mod_dir)) if osd_written else None,
         "new_nif": str(nif_out.relative_to(out_mod_dir)),
         # standard aliases shared with CBBE/3BA records
         "set_name": new_set,
@@ -1107,14 +1185,27 @@ def convert_item(item: OutfitItem, body: BodyRef, cfg: dict,
         "osd_entries": len(osd_entries),
         "seconds": round(time.time() - t0, 2),
     }
+    if geometry_info:
+        rec["reference"] = geometry_info.get("reference")
+        rec["geometry"] = geometry_info
+        rec["uniboob_version"] = UNIBOOB_VERSION
     mf["items"][item.key] = rec
     mf["updated"] = rec["time"]
     write_manifest(out_mod_dir, mf)
-    log(_L(
-        f"   -> {new_set}: +{len(added_names)} 个滑块，{len(osd_entries)} 条 OSD 记录，"
-        f"{len(work_shapes)} 个形状，{rec['seconds']} s",
-        f"   -> {new_set}: +{len(added_names)} sliders, {len(osd_entries)} OSD entries, "
-        f"{len(work_shapes)} shapes, {rec['seconds']} s"))
+    if geometry_info:
+        log(_L(
+            f"   -> {new_set}: 束胸 {geometry_info['moved_vertices']} 个顶点"
+            f"（最大位移 {geometry_info['max_shift']}），+{len(added_names)} 个滑块，"
+            f"{len(osd_entries)} 条 OSD 记录，{rec['seconds']} s",
+            f"   -> {new_set}: UniBoob reshaped {geometry_info['moved_vertices']} vertex/vertices "
+            f"(max shift {geometry_info['max_shift']}), +{len(added_names)} sliders, "
+            f"{len(osd_entries)} OSD entries, {rec['seconds']} s"))
+    else:
+        log(_L(
+            f"   -> {new_set}: +{len(added_names)} 个滑块，{len(osd_entries)} 条 OSD 记录，"
+            f"{len(work_shapes)} 个形状，{rec['seconds']} s",
+            f"   -> {new_set}: +{len(added_names)} sliders, {len(osd_entries)} OSD entries, "
+            f"{len(work_shapes)} shapes, {rec['seconds']} s"))
     return rec
 
 
