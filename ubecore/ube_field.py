@@ -19,6 +19,13 @@ from nifly_env import NifFile, knn, read_osd
 
 CACHE = os.path.join(env.WORK, "field_cache.npz") if env.WORK else None
 CACHE_VERSION = 2
+_FIELD_OVERRIDE = None
+
+
+def set_cache_override(ref):
+    """Use a prebuilt field cache for the current conversion (None = normal loader)."""
+    global _FIELD_OVERRIDE
+    _FIELD_OVERRIDE = ref
 
 
 class MissingReference(RuntimeError):
@@ -30,7 +37,9 @@ def parts():
     out = []
     for key, partition, folder in env.UBE_PARTS:
         nif, osd, osp = env.ube_part(folder)
-        if not (nif and osd and osp):
+        # The geometry field only reads the shape and its slider diffs; conversion
+        # references installed under RefTemplates have no SliderSets .osp lookup.
+        if not (nif and osd):
             raise MissingReference(f"UBE 2.0 BodySlide files not found ({folder}). Install UBE 2.0 and enable it.")
         out.append((key, partition, nif, osd, osp))
     return out
@@ -168,6 +177,8 @@ def build_cache(log=print):
 
 def load_cache():
     """The reference cache; rebuilt when it is missing or one of its source files changed (UBE / 3BA update)."""
+    if _FIELD_OVERRIDE is not None:
+        return _FIELD_OVERRIDE
     rn, ro, t3_path, part_nifs = inputs()
     want = _signature([rn, ro, t3_path] + part_nifs)
     if os.path.exists(CACHE):

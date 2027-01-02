@@ -602,7 +602,7 @@ def project_sources():
     try:
         with open(cache, encoding="utf-8") as f:
             c = json.load(f)
-        if c.get("key") == key and c.get("v") == 2:
+        if c.get("key") == key and c.get("v") == 3:
             return {k: v[0] for k, v in c["map"].items()}
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
@@ -619,7 +619,7 @@ def cbbe_sources():
     try:
         with open(cache, encoding="utf-8") as f:
             c = json.load(f)
-        if c.get("key") == key and c.get("v") == 2:
+        if c.get("key") == key and c.get("v") == 3:
             return {k: v[0] for k, v in c["map"].items() if v[1]}
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
@@ -644,6 +644,12 @@ def _projects_map(key, cache):
                 folder, srcf, op, of = (ss.findtext(k) for k in ("DataFolder", "SourceFile", "OutputPath", "OutputFile"))
                 if not (folder and srcf and op and of):
                     continue
+                # Generated Necoco projects are inputs of this tool, never a clean
+                # CBBE/3BA BodySlide source project to convert from.
+                sname = (ss.get("name") or "").strip()
+                if (sname.startswith(("Necoco Auto - ", "Necoco Unified Body"))
+                        or folder.startswith(("Necoco Auto - ", "Necoco Unified Body"))):
+                    continue
                 op = op.strip().replace("/", "\\").strip("\\")
                 op = op[7:] if op.lower().startswith("meshes\\") else ("" if op.lower() == "meshes" else op)
                 if op.lower().startswith("!ube"):
@@ -651,9 +657,18 @@ def _projects_map(key, cache):
                 src = os.path.join(os.path.dirname(d), "ShapeData", folder, srcf)
                 if os.path.isfile(src):
                     xml = ET.tostring(ss, encoding="unicode").lower()
-                    out.setdefault(os.path.join(op, of.strip()).lower(), [src, bool(re.search(r"cbbe|3ba", xml))])
+                    # Some mods ship several SliderSets writing the same output (a static mesh and an
+                    # [SMP] physics variant).  The first one seen is not always the one the game uses:
+                    # prefer [SMP], then any other SMP/Half-SMP variant, over the plain mesh.
+                    text = (sname + " " + srcf).lower()
+                    smp = 2 if "[smp]" in text else (1 if "smp" in text else 0)
+                    cbbe = bool(re.search(r"cbbe|3ba", xml))
+                    k = os.path.join(op, of.strip()).lower()
+                    cur = out.get(k)
+                    if cur is None or (smp, cbbe) > (cur[2], cur[1]):
+                        out[k] = [src, cbbe, smp]
     with open(cache, "w", encoding="utf-8") as f:
-        json.dump({"key": key, "v": 2, "map": out}, f)
+        json.dump({"key": key, "v": 3, "map": out}, f)
     return out
 
 
@@ -661,6 +676,7 @@ SRC_SIG = os.path.join(env.WORK, "tailor_sources.json") if env.WORK else None
 SOURCE_SIGS = {}                         # base -> signature of the source used by the last prepare_sources()
 HAS_CBBE = {}                            # base -> True when another mod ships the outfit's CBBE / 3BA BodySlide project
 SINGLE = {}                              # base -> True: a single-weight mesh (base.nif, no _0 / _1 pair)
+FORCE_CLEAN_SOURCE = set()               # base.lower(): use the CBBE project's clean ShapeData source
 
 
 def source_sig(resolver, base):
@@ -771,6 +787,36 @@ def _copy_weight0(resolver, base, src1, read_from_bsa, overwrite=True, hint=None
         os.remove(tmp)
 
 
+def _already_converted(path):
+    """True when a loose built mesh is already a UBE/Necoco conversion result.
+
+    The target BaseShape added by UBE Tailor / Necoco Tailor carries the UBE
+    body texture and a large vertex count.  Reading such a built file back as
+    a CBBE source would conform a converted body to another reference and
+    break the body (double conversion).
+    """
+    try:
+        n = NifFile(path)
+        try:
+            for s in n.shapes:
+                if str(s.name).lower() != "baseshape":
+                    continue
+                tex = dict(s.textures) if s.textures is not None else {}
+                diffuse = str(tex.get("Diffuse") or "").replace("/", "\\").lower()
+                if "ube" in diffuse and len(s.verts) >= 20000:
+                    return True
+        finally:
+            close = getattr(n, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return False
+
+
 def prepare_sources(bases, log=None):
     """{base: source nif or None}. Each outfit's winning mesh is copied into work\\src, and copied again when the
     mod changed it (the copy is checked against the source's signature). Packed meshes are read straight out of
@@ -790,6 +836,19 @@ def prepare_sources(bases, log=None):
         # ORIGINAL mesh - never the CBBE version BodySlide built over it (stage 1 builds to the outfit's own path)
         if HAS_CBBE[base]:
             kind, src, rel, sig = source_sig(resolver, base)
+            forced_clean = base.lower() in FORCE_CLEAN_SOURCE
+            if (forced_clean or (kind == "loose" and _already_converted(src))):
+                clean = cb.get(base.lower())
+                if clean and os.path.isfile(clean) and os.path.normcase(clean) != os.path.normcase(src):
+                    if log:
+                        why = ("using the clean CBBE/3BA BodySlide project source for this "
+                               "re-conversion") if forced_clean else (
+                            "the game mesh is already a UBE/Necoco conversion; using the clean "
+                            "CBBE/3BA BodySlide project source instead")
+                        log(f"   {base}: {why}")
+                    kind, src = "loose", clean
+                    st = os.stat(clean)
+                    sig = [os.path.normcase(clean), int(st.st_mtime), st.st_size]
         else:
             kind, src, rel, sig = original_sig(resolver, base)
         srcs[base] = None
@@ -886,14 +945,26 @@ class _InlinePool:
         pass
 
 
-def _pool(workers, init, args=()):
+def _child_init(setup, init, args):
+    if setup:
+        setup[0](*setup[1])
+    init(*args)
+
+
+def _pool(workers, init, args=(), setup=None):
+    """Conversion pool. With setup given and workers > 1: one spawned process per worker; each runs setup (the
+    same configuration as this process) and then init. Otherwise sequential in this process."""
     for v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[v] = "2"
-    return _InlinePool(init, args)
+    if workers <= 1 or setup is None:
+        return _InlinePool(init, args)
+    ctx = multiprocessing.get_context("spawn")
+    return ctx.Pool(workers, initializer=_child_init, initargs=(setup, init, args))
 
 
-def convert(bases, workers=6, on=None, stop=None):
-    """Make UBE projects for the mesh bases. on(i, total, base, set name or None, error or None, log lines)."""
+def convert(bases, workers=6, on=None, stop=None, setup=None):
+    """Make UBE projects for the mesh bases. on(i, total, base, set name or None, error or None, log lines).
+    setup = (function, args) run in every pool process when workers > 1 (see _pool)."""
     db = load_db()
     total = len(bases)
     srcs = prepare_sources(bases, log=(lambda s: on(0, total, s, None, None, [])) if on else None)
@@ -936,7 +1007,7 @@ def convert(bases, workers=6, on=None, stop=None):
                                              f"BodySlide files first: {e}") from None
     if jobs:
         ube_field.load_cache()            # build the reference cache once here, not in every worker at the same time
-        with _pool(max(1, min(workers, len(jobs))), _init, (need_s1,)) as pool:
+        with _pool(max(1, min(workers, len(jobs))), _init, (need_s1,), setup) as pool:
             for base, name, lines, err in _results(pool, _convert_one, jobs, stop):
                 i += 1
                 if err and err.startswith("HEAD: "):

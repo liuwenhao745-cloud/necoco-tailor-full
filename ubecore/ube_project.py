@@ -64,4 +64,12 @@ def _copy_shape(ube, nif):
         if path:
             new.set_texture(slot, path)
     if b.partitions:
-        new.set_partitions(b.partitions, b.partition_tris)
+        parts = list(b.partitions)
+        if len(parts) > 1:
+            # Keep every triangle in the primary biped slot: the UBE Necoco body keeps its vulva/anus
+            # triangles in the modder slot SBP_53_MOD_LEG_RIGHT, which the game hides for outfits that
+            # only use the standard armor slots (32, 34, ...), so the vulva vanished when they were worn.
+            primary = next((p for p in parts if p.id == 32), parts[0])
+            new.set_partitions([primary], [0] * len(b.partition_tris))
+        else:
+            new.set_partitions(b.partitions, b.partition_tris)

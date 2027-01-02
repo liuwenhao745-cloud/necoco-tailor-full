@@ -265,6 +265,10 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
     E = stack([gpos[s["block"]] for s in main])
     E_feet = stack([gpos[s["block"]] for s in main if 37 in parts_of.get(s["name"], set())])
     E_rest = stack([gpos[s["block"]] for s in main if 37 not in parts_of.get(s["name"], set())])
+    # Every body shape, including the 'etc' (genital) pieces: they plug the holes of the main 3BA body.
+    # The hide check below must see them, or the UBE body's own genitals are hidden (a visible hole
+    # whenever the outfit does not cover that area).
+    E_all = stack([gpos[s["block"]] for s in shapes if s["name"] in bodies])
 
     # high heels: the outfit's feet stand on tiptoe -> use UBE feet with HiHeelz_CBBE baked in
     # (also for outfits without 3BA feet inside, e.g. leggings made for heels: judged by the outfit itself)
@@ -301,18 +305,41 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
                 tri, bary, _dist = ube_field.project(P_low, Vfit, feet.tris)
                 flat = (P_low, ube_field.interp(feet.verts - Vfit, feet.tris, tri, bary), round(float(h), 2))
                 Vh = None                               # anti-clip and sliders against the flat feet
+    field_body, field_fixed, field_t3 = E, None, None
     if flat is not None:
-        field = ube_field.Field(ref, E_rest, "b", fixed=flat[:2], t3_exclude=ref["T3"][:, 2] < 16)
+        field_body, field_fixed, field_t3 = E_rest, flat[:2], ref["T3"][:, 2] < 16
     elif Vh is not None and not len(E_feet):
         # no 3BA feet to map from: the 3BA heel foot is within ~0.3 of UBE's, so pin the foot area to UBE's heel foot
-        field = ube_field.Field(ref, E_rest, "b", fixed=(Vh, np.zeros_like(Vh)), t3_exclude=ref["T3"][:, 2] < 16)
+        field_body, field_fixed, field_t3 = E_rest, (Vh, np.zeros_like(Vh)), ref["T3"][:, 2] < 16
     elif Vh is not None:
         tri, bary, dist = ube_field.project(E_feet, Vh, feet.tris)
         q = ube_field.interp(Vh, feet.tris, tri, bary)
         heel_fit = round(float(dist.mean()), 3)
-        field = ube_field.Field(ref, E_rest, "b", fixed=(E_feet, q - E_feet), t3_exclude=ref["T3"][:, 2] < 16)
+        field_body, field_fixed, field_t3 = E_rest, (E_feet, q - E_feet), ref["T3"][:, 2] < 16
+    field = ube_field.Field(ref, field_body, "b", fixed=field_fixed, t3_exclude=field_t3)
+    uni_mode = isinstance(ref, dict) and ref.get("uniboob_chest_only")
+    normal_field = None
+    if uni_mode:
+        from ube_uniboob import (UNIBOOB_SLIDER_NAME, UNIBOOB_SMOOTH_SLIDER_NAME,
+                                 UNIBOOB_SCALE_SLIDER_NAME, UNIBOOB_SLIDER_DEFAULT,
+                                 UNIBOOB_SMOOTH_DEFAULT, UNIBOOB_SCALE_DEFAULT,
+                                 UNIBOOB_SMOOTH_FILL, UNIBOOB_SCALE_GAIN, UNIBOOB_SCALE_PIVOT,
+                                 center_bridge_weight, chest_weight, centre_below_bust)
+        normal_ref = dict(ref)
+        normal_ref["Rtb"] = ref["normal_Rtb"]
+        normal_ref["T3tb"] = ref["normal_T3tb"]
+        normal_ref["uniboob_chest_only"] = False
+        normal_field = ube_field.Field(normal_ref, field_body, "b", fixed=field_fixed, t3_exclude=field_t3)
+        uni_helper_rx = re.compile(r"(?i)^(?:virtual|collision|ignoreme|po\d+)")
+        uni_slider_name, uni_smooth_name = UNIBOOB_SLIDER_NAME, UNIBOOB_SMOOTH_SLIDER_NAME
+        uni_scale_name = UNIBOOB_SCALE_SLIDER_NAME
+        uni_slider_default, uni_smooth_default = UNIBOOB_SLIDER_DEFAULT, UNIBOOB_SMOOTH_DEFAULT
+        uni_scale_default = UNIBOOB_SCALE_DEFAULT
+        uni_smooth_fill = float(UNIBOOB_SMOOTH_FILL)
+        uni_scale_gain = float(UNIBOOB_SCALE_GAIN)
+        uni_scale_pivot = np.asarray(UNIBOOB_SCALE_PIVOT, dtype=np.float64)
     else:
-        field = ube_field.Field(ref, E, "b")
+        uni_slider_name = uni_smooth_name = uni_scale_name = None
     ref_verts = {r.shape: (Vh if Vh is not None and r is feet else r.verts) for r in use}
 
     # anti-clip surface: UBE body + feet (heel pose if any) + hands, outward face normals
@@ -325,17 +352,37 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
     SN /= np.linalg.norm(SN, axis=1, keepdims=True) + 1e-12
     pushed = 0
     conformed = {}
+    uni_deltas = {}
+    uni_smooth = {}
+    uni_scale = {}
     for s in shapes:
-        d = field(gpos[s["block"]])
-        if flat is not None and re.search(r"(?i)ground", s["name"]) and not tex_of.get(s["name"]):
+        nm = s["name"]
+        g = gpos[s["block"]]
+        d = field(g)
+        if flat is not None and re.search(r"(?i)ground", nm) and not tex_of.get(nm):
             d = np.zeros_like(d)                         # the SMP floor plane stays on the floor
-        if s["name"] not in bodies:
-            p = push_out(gpos[s["block"]] + d, SV, SF, SN)
+        if nm not in bodies:
+            p = push_out(g + d, SV, SF, SN)
             pushed += int((np.abs(p).sum(1) > 0).sum())
             d = d + p
-        conformed[s["name"]] = gpos[s["block"]] + d
-        nif.set_positions(s, pos[s["block"]] + (s1p.from_ref_delta(d, g2s.get(s["name"]), rxf) if s["skinned"]
-                                                else nif.to_local_delta(s, d)))
+        binder_total = g + d
+        conformed[nm] = binder_total
+        nif_delta = d
+        if uni_mode and nm not in bodies and not uni_helper_rx.match(nm):
+            dn = normal_field(g)
+            if flat is not None and re.search(r"(?i)ground", nm) and not tex_of.get(nm):
+                dn = np.zeros_like(dn)
+            pn = push_out(g + dn, SV, SF, SN)
+            dn = dn + pn
+            normal_total = g + dn
+            binder_bust = centre_below_bust(binder_total)
+            uni_deltas[nm] = binder_bust - normal_total
+            uni_smooth[nm] = (uni_smooth_fill * center_bridge_weight(binder_bust))[:, None] * np.array([0.0, 1.0, 0.0])
+            uni_scale[nm] = (uni_scale_gain * (binder_bust - uni_scale_pivot)
+                             * chest_weight(binder_bust)[:, None])
+            nif_delta = dn
+        nif.set_positions(s, pos[s["block"]] + (s1p.from_ref_delta(nif_delta, g2s.get(nm), rxf) if s["skinned"]
+                                                else nif.to_local_delta(s, nif_delta)))
     if Vh is not None and feet_in:
         fs = next(s for s in nif.shapes if s["name"] == feet.shape)
         if not fs["skinned"]:
@@ -370,7 +417,7 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
             idx = np.arange(s["nverts"])
             entries.append((s["name"] + ZAP, idx, np.tile([0.0, 1.0, 0.0], (len(idx), 1))))
             zap_rows.append((s["name"] + ZAP, s["name"]))
-    Ec = E + field(E) if len(E) else E
+    Ec = E_all + field(E_all) if len(E_all) else E_all
     tris_of = {rename.get(x.name, x.name): np.array(x.tris, dtype=np.int64) for x in src_nif.shapes}
     for r in use:
         olds = [n for n in bodies if r.partition in parts_of.get(n, set()) and n in conformed]
@@ -383,9 +430,13 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
             hide = np.nonzero(ds > ZAP_SURFACE)[0]
         elif len(Ec):
             dist, _ = knn(Ec, ref_verts[r.shape])
-            hide = np.nonzero(dist[:, 0] > 1.2)[0]
+            hide = np.nonzero(dist[:, 0] > 1.5)[0]
         else:
             hide = np.arange(len(r.verts))
+        if uni_mode and r.key not in ("feet", "hands"):
+            # 0.6.2: the UniBoob binder is flatter than the body, so the body's own chest must never be
+            # statically removed; where the body pokes through the garment it stays visible.
+            hide = hide[:0]
         hidden[r.shape] = (len(hide), len(r.verts))
         if len(hide):
             entries.append((r.shape + ZAP, hide, np.tile([0.0, 1.0, 0.0], (len(hide), 1))))
@@ -418,7 +469,11 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
             parts = []
             for r in refs:
                 dn = r.sliders.get(name, (None, None))[1]
-                parts.append(r.osd[dn] if dn and dn in r.osd else np.zeros_like(r.verts))
+                local = getattr(r, "local_osd", None) or {}
+                if dn and dn in local:
+                    parts.append(local[dn])
+                else:
+                    parts.append(r.osd[dn] if dn and dn in r.osd else np.zeros_like(r.verts))
             D = np.vstack(parts)
             if np.abs(D).max() > 0:
                 for n in outfit:
@@ -432,6 +487,34 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
                         entries.append((n + name, keep, diff[keep]))
                         rows.append((n + name, n, None))
         data_for[name] = rows
+    custom_slider_rows = []
+    if uni_mode and uni_deltas:
+        shape_by_name = {s["name"]: s for s in shapes}
+        for slider_name, default_value, deltas in (
+                (uni_slider_name, uni_slider_default, uni_deltas),
+                (uni_smooth_name, uni_smooth_default, uni_smooth),
+                (uni_scale_name, uni_scale_default, uni_scale)):
+            if slider_name in sliders:
+                raise ValueError(f"generated slider name collides with an existing body slider: {slider_name}")
+            rows = []
+            for n, delta_ref in deltas.items():
+                diff = delta_ref
+                if n in skinned:
+                    diff = s1p.from_ref_delta(diff, g2s.get(n), rxf)
+                elif n in shape_by_name:
+                    diff = nif.to_local_delta(shape_by_name[n], diff)
+                mag = np.abs(diff).max(1)
+                keep = np.nonzero(mag > 1e-5)[0]
+                if len(keep) and mag.max() > 1e-3:
+                    dn = n + slider_name
+                    entries.append((dn, keep, diff[keep]))
+                    rows.append((dn, n))
+            if rows:
+                custom_slider_rows.append((slider_name, default_value, rows))
+        if custom_slider_rows:
+            log(f"   [UniBoob] 加入可调滑块：{uni_slider_name}（默认 {int(uni_slider_default)}）、"
+                f"{uni_smooth_name}（默认 {int(uni_smooth_default)}）、"
+                f"{uni_scale_name}（默认 {int(uni_scale_default)}）")
     write_osd(os.path.join(shape_dir, osd_name), entries)
 
     out_dir, out_file = os.path.split(base)
@@ -458,6 +541,12 @@ def make_project(base, src, ref, refs, resolver, log=print, slots=None, single=F
                 L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)} local="true">{escape(osd_name + chr(92) + dn)}</Data>')
             else:
                 L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)}>{escape(ext + chr(92) + dn)}</Data>')
+        L.append("        </Slider>")
+    for slider_name, default_value, rows in custom_slider_rows:
+        dv = int(round(default_value))
+        L.append(f'        <Slider name={quoteattr(slider_name)} invert="false" small="{dv}" big="{dv}" default="{dv}">')
+        for dn, tgt in rows:
+            L.append(f'            <Data name={quoteattr(dn)} target={quoteattr(tgt)} local="true">{escape(osd_name + chr(92) + dn)}</Data>')
         L.append("        </Slider>")
     if zap_rows:
         L.append(f'        <Slider name="{ZAP}" invert="false" small="100" big="100" zap="true" hidden="true">')
